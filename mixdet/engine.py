@@ -272,6 +272,10 @@ def running_server(model, mode, profile, run_dir, *, window_size=64, group_size=
                 if proc.poll() is not None:
                     raise RuntimeError(f"Server exited with {proc.returncode}; see {log.name}")
                 try:
+                    # /server_info is available while upstream is still warming up.
+                    # /health returns 503 until the scheduler transitions to Up.
+                    with urlopen(url + "/health", timeout=10) as response:
+                        response.read()
                     info = fetch_info(url)
                     break
                 except (URLError, TimeoutError, ConnectionError):
