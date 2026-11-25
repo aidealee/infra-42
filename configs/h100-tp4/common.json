@@ -1,0 +1,13 @@
+{
+  "tp_size": 4, "dp_size": 1, "pp_size": 1,
+  "dtype": "bfloat16", "kv_cache_dtype": "bf16", "attention_backend": "fa3",
+  "page_size": 1, "context_length": 8192,
+  "max_running_requests": 16, "max_total_tokens": 65536,
+  "sampling_backend": "pytorch", "sampling_defaults": "openai", "random_seed": 42,
+  "enable_metrics": true,
+  "chunked_prefill_size": -1,
+  "disable_radix_cache": true, "disable_chunked_prefix_cache": true,
+  "disable_overlap_schedule": true, "disable_custom_all_reduce": true,
+  "stream_output": true,
+  "enable_torch_symm_mem": false
+}

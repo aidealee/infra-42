@@ -1,0 +1,2 @@
+# Install a CPU-only torch wheel separately (see README).
+numpy>=1.26,<3

@@ -1,0 +1,5 @@
+{
+  "repository": "https://github.com/microsoft/llm-42.git",
+  "commit": "143cb7075d96b756edc3ef44e6f752cb4fcc90e2",
+  "container": "lmsysorg/sglang:v0.5.4"
+}

@@ -1,0 +1,1687 @@
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 2405c8c7559d8b483f7fe5848467eb00fdf405fc..f4e4d9582303cb403548681b69ec0732f6c44379 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -11,6 +11,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ # ==============================================================================
++# Modified for infra-42: selective deterministic serving.
+ """
+ The entry point of inference server. (SRT = SGLang Runtime)
+ 
+@@ -659,6 +660,13 @@ if os.environ.get("SGLANG_DUMPER_SERVER_PORT") == "reuse":
+ @app.api_route("/generate", methods=["POST", "PUT"])
+ async def generate_request(obj: GenerateReqInput, request: Request):
+     """Handle a generate request."""
++    if obj.stream and _global_state.tokenizer_manager.server_args.enable_llm42:
++        from sglang.srt.llm42.service_contract import validate_request
++        try:
++            validate_request(obj, _global_state.tokenizer_manager.preferred_sampling_params)
++        except ValueError as exc:
++            return _create_error_response(exc)
++        request.state.llm42_request_validated = True
+     if obj.stream:
+ 
+         async def stream_results() -> AsyncIterator[bytes]:
+diff --git a/python/sglang/srt/layers/attention/flashattention_backend.py b/python/sglang/srt/layers/attention/flashattention_backend.py
+index 9ad7db0e84920daac4e44a41d164e6196cf2301c..e89b36531734ebb7aaa46ff731705eca03fd2d8f 100644
+--- a/python/sglang/srt/layers/attention/flashattention_backend.py
++++ b/python/sglang/srt/layers/attention/flashattention_backend.py
+@@ -1,3 +1,4 @@
++# Modified for infra-42: selective deterministic serving.
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+@@ -629,6 +630,13 @@ class FlashAttentionBackend(AttentionBackend):
+             metadata.page_table = forward_batch.req_to_token_pool.req_to_token[
+                 forward_batch.req_pool_indices, : metadata.max_seq_len_k
+             ]
++            if forward_batch.forward_mode.is_target_llm42_verify():
++                from sglang.srt.llm42.service_contract import verification_page_table
++                writes = forward_batch.out_cache_loc.view(len(forward_batch.extend_seq_lens_cpu), -1)
++                metadata.page_table = verification_page_table(
++                    metadata.page_table, forward_batch.extend_prefix_lens, writes,
++                    metadata.max_seq_len_k,
++                )
+ 
+             if any(
+                 forward_batch.extend_prefix_lens_cpu
+diff --git a/python/sglang/srt/llm42/__init__.py b/python/sglang/srt/llm42/__init__.py
+index b4b7b11cf90075fc71c579d53e4dd405b591b678..7f7635a6619fe3480e940e8fc6e22443c92c1544 100755
+--- a/python/sglang/srt/llm42/__init__.py
++++ b/python/sglang/srt/llm42/__init__.py
+@@ -1,6 +1,7 @@
+ # Copyright (c) Microsoft Corporation.
+ # Licensed under the MIT License.
+ # ==============================================================================
++# Modified for infra-42: selective deterministic serving.
+ """LLM-42: Deterministic inference via decode-verify-rollback (DVR).
+ 
+ This module implements the core DVR protocol described in the LLM-42 paper
+@@ -22,8 +23,14 @@ Typical usage (from the scheduler)::
+     rollbacks = worker.check_and_verify_deterministic_requests(batch)
+ """
+ 
+-from sglang.srt.llm42.llm42_info import LLM42Info
+-from sglang.srt.llm42.llm42_worker import LLM42Worker
++def __getattr__(name):
++    if name == "LLM42Info":
++        from .llm42_info import LLM42Info
++        return LLM42Info
++    if name == "LLM42Worker":
++        from .llm42_worker import LLM42Worker
++        return LLM42Worker
++    raise AttributeError(name)
+ 
+ __all__ = [
+     "LLM42Info",
+diff --git a/python/sglang/srt/llm42/kv_audit.py b/python/sglang/srt/llm42/kv_audit.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..956ae19224030e2d5d4c18e44c904c16b3d39c42
+--- /dev/null
++++ b/python/sglang/srt/llm42/kv_audit.py
+@@ -0,0 +1,96 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Bounded, opt-in inspection of physical KV for a dedicated TP probe."""
++
++import hashlib
++import json
++from pathlib import Path
++
++import torch
++
++
++class KVAudit:
++    def __init__(self, directory, target_worker):
++        self.worker = target_worker
++        self.rank = target_worker.tp_rank
++        self.path = Path(directory) / f"kv-rank-{self.rank}.jsonl"
++        self.path.parent.mkdir(parents=True, exist_ok=True)
++        # A probe run owns a fresh directory. Never join records from two runs.
++        with self.path.open("x", encoding="utf-8"):
++            pass
++        self.rid = None
++        self.windows = 0
++
++    def _snapshot(self, slots):
++        pool = self.worker.model_runner.token_to_kv_pool
++        layers = (pool.start_layer, pool.start_layer + pool.layer_num - 1)
++        return {
++            layer: tuple(buffer.index_select(0, slots.long()).detach().cpu()
++                         for buffer in pool.get_kv_buffer(layer))
++            for layer in dict.fromkeys(layers)
++        }
++
++    def before(self, reqs, info, batch, inputs, width):
++        if self.windows >= 8:
++            return None
++        if self.rid is None:
++            self.rid = reqs[0].rid
++        index = next((i for i, req in enumerate(reqs) if req.rid == self.rid), None)
++        if index is None:
++            return None
++        req = reqs[index]
++        n = info.output_lens[index]
++        anchor = len(req.origin_input_ids) + req.llm42_verified_tokens - 1
++        row = batch.req_to_token_pool.req_to_token[req.req_pool_idx]
++        writes = inputs.out_cache_loc.view(-1, width)[index, :n]
++        return {
++            "index": index, "n": n, "anchor": anchor, "row": row, "writes": writes,
++            "physical_before": row[anchor:anchor + n].tolist(),
++            "before": self._snapshot(writes),
++        }
++
++    def replay(self, audit, inputs, predictions, width):
++        if audit is None:
++            return
++        audit["verified"] = self._snapshot(audit["writes"])
++        original = predictions.view(-1, width)[audit["index"], :audit["n"]].detach().cpu()
++        # Inputs and the prefix strictly before the anchor have not changed.
++        # The same verifier writes to the same physical destinations a second time.
++        reference = self.worker.forward_batch_generation(inputs).next_token_ids
++        replayed = reference.view(-1, width)[audit["index"], :audit["n"]].detach().cpu()
++        audit["replayed"] = self._snapshot(audit["writes"])
++        audit["reference_ids"] = replayed.tolist()
++        audit["reference_ids_match"] = torch.equal(original, replayed)
++
++    def finish(self, audit, reqs, batch, decisions):
++        if audit is None:
++            return
++        i = audit["index"]
++        req, decision = reqs[i], decisions[i]
++        keep = decision.verified
++        anchor = audit["anchor"]
++        after = audit["row"][anchor:anchor + keep].tolist()
++        before = audit["physical_before"][:keep]
++        writes = audit["writes"][:keep].tolist()
++        layers = {}
++        for layer in audit["before"]:
++            layers[layer] = {}
++            for phase in ("before", "verified", "replayed"):
++                layers[layer][phase] = {
++                    kind: hashlib.sha256(tensor[:keep].contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
++                    for kind, tensor in zip(("k", "v"), audit[phase][layer])
++                }
++        next_input = int(batch.output_ids[batch.reqs.index(req)].item())
++        expected = audit["reference_ids"][keep - 1] if decision.corrected else req.output_ids[-1]
++        self.windows += 1
++        record = {
++            "rank": self.rank, "rid": self.rid, "window": self.windows,
++            "retained": keep, "corrected": decision.corrected, "physical_slots_before": before,
++            "physical_slots_after": after, "write_slots": writes, "layers": layers,
++            "slots_match": before == writes == after,
++            "retained_kv_match": all(item["verified"] == item["replayed"] for item in layers.values()),
++            "reference_ids_match": audit["reference_ids_match"],
++            "next_input": next_input, "expected_next_input": expected,
++            "next_input_match": next_input == expected,
++        }
++        with self.path.open("a", encoding="utf-8") as handle:
++            handle.write(json.dumps(record, sort_keys=True) + "\n")
+diff --git a/python/sglang/srt/llm42/llm42_info.py b/python/sglang/srt/llm42/llm42_info.py
+index 1dd6a9132df7fa57ff63163bcbbcdbec7effda35..f5796c8eb84255795d9d6ae840c9ecf8d4aa228f 100755
+--- a/python/sglang/srt/llm42/llm42_info.py
++++ b/python/sglang/srt/llm42/llm42_info.py
+@@ -1,6 +1,7 @@
+ # Copyright (c) Microsoft Corporation.
+ # Licensed under the MIT License.
+ # ==============================================================================
++# Modified for infra-42: selective deterministic serving.
+ """Verification batch metadata for the LLM-42 DVR protocol.
+ 
+ This module defines ``LLM42Info``, which holds all the bookkeeping needed to
+@@ -22,10 +23,10 @@ import logging
+ import math
+ from typing import TYPE_CHECKING, List, Optional
+ 
+-import numpy as np
+ import torch
+ 
+ from sglang.srt.model_executor.forward_batch_info import ForwardMode
++from sglang.srt.llm42.service_contract import commit_window, kv_write_slots
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+@@ -65,11 +66,7 @@ class LLM42Info:
+         self.num_real_requests = len(output_lens)
+         self.num_dummy_requests = 0
+ 
+-        # KV-cache slots needed for padding positions.
+-        # Each request's verification input has ``padded_len`` tokens; the first
+-        # token reuses the context cache slot, so ``padded_len - 1`` *new* slots
+-        # are required.
+-        self.padding_cache_slots = [max(0, padded_len - 1) for padded_len in padded_lens]
++        self.padding_cache_slots = list(padding_counts)
+         self.total_padding_cache_slots = sum(self.padding_cache_slots)
+         
+         # Will be set after KV cache allocation for padding
+@@ -199,82 +196,6 @@ class LLM42Info:
+         # No allocated tensor to free — the pool owns it
+         self.padding_cache_locs_allocated = None
+ 
+-    def allocate_padding_kv_cache(self, token_to_kv_pool_allocator) -> bool:
+-        """
+-        Allocate temporary KV cache slots for padding tokens.
+-        
+-        This is the fallback path used when no pre-allocated padding pool is
+-        available (variable-size verification).  When a
+-        ``FixedSizeVerificationPool`` is in use, call :meth:`set_padding_cache_locs`
+-        instead.
+-        
+-        Args:
+-            token_to_kv_pool_allocator: The KV cache allocator
+-            
+-        Returns:
+-            True if allocation succeeded (or no padding needed), False otherwise
+-        """
+-        if self.total_padding_cache_slots == 0:
+-            return True
+-        
+-        # With paged allocation, we need to allocate in multiples of page_size
+-        page_size = token_to_kv_pool_allocator.page_size
+-        if page_size > 1:
+-            # Round up to nearest page
+-            slots_to_allocate = ((self.total_padding_cache_slots + page_size - 1) // page_size) * page_size
+-        else:
+-            slots_to_allocate = self.total_padding_cache_slots
+-        
+-        # Allocate KV cache slots for padding input tokens
+-        allocated_locs = token_to_kv_pool_allocator.alloc(slots_to_allocate)
+-        
+-        # Store full allocation for later freeing
+-        self.padding_cache_locs_allocated = allocated_locs
+-        
+-        # Only use the slots we actually need (first total_padding_cache_slots)
+-        if allocated_locs is not None and len(allocated_locs) > 0:
+-            if len(allocated_locs) > self.total_padding_cache_slots:
+-                self.padding_cache_locs = allocated_locs[:self.total_padding_cache_slots]
+-            else:
+-                self.padding_cache_locs = allocated_locs
+-        else:
+-            self.padding_cache_locs = None
+-        
+-        if self.padding_cache_locs is None or len(self.padding_cache_locs) == 0:
+-            original_outputs_list = self.original_outputs.tolist()
+-            new_original_outputs = []
+-            offset = 0
+-            for i, padded_len in enumerate(self.padded_lens):
+-                actual_len = self.output_lens[i]
+-                # Take only actual tokens, skip padding
+-                new_original_outputs.extend(original_outputs_list[offset:offset + actual_len])
+-                offset += padded_len
+-            
+-            self.original_outputs = torch.tensor(new_original_outputs, dtype=torch.int64)
+-            self.padded_lens = self.output_lens.copy()
+-            self.padding_counts = [0] * len(self.padding_counts)
+-            self.padding_cache_slots = [0] * len(self.padding_cache_slots)
+-            self.padding_masks = [[True] * l for l in self.output_lens]
+-            self.total_padding_cache_slots = 0
+-            return False
+-        
+-        return True
+-
+-    def free_padding_kv_cache(self, token_to_kv_pool_allocator):
+-        """
+-        Free the temporarily allocated KV cache slots for padding.
+-        
+-        Should be called after verification is complete.
+-        
+-        Args:
+-            token_to_kv_pool_allocator: The KV cache allocator
+-        """
+-        # Free the full allocated tensor, not just the portion we used
+-        if self.padding_cache_locs_allocated is not None and len(self.padding_cache_locs_allocated) > 0:
+-            token_to_kv_pool_allocator.free(self.padding_cache_locs_allocated)
+-            self.padding_cache_locs_allocated = None
+-            self.padding_cache_locs = None
+-
+     # ------------------------------------------------------------------
+     # Batch construction
+     # ------------------------------------------------------------------
+@@ -330,7 +251,8 @@ class LLM42Info:
+         prefix_lens_list = []
+         
+         for i, req in enumerate(reqs_to_verify):
+-            actual_unverified = req.output_ids[req.llm42_verified_tokens:]
++            start = req.llm42_verified_tokens
++            actual_unverified = req.output_ids[start:start + self.output_lens[i]]
+             padded_len = self.padded_lens[i]
+             actual_len = self.output_lens[i]
+             
+@@ -397,7 +319,7 @@ class LLM42Info:
+         verify_batch.seq_lens_sum = total_seq_lens.sum().item()
+         verify_batch.orig_seq_lens = total_seq_lens.clone()
+         
+-        verify_batch.return_logprob = True
++        verify_batch.return_logprob = False
+         verify_batch.top_logprobs_nums = [0] * len(reqs_to_verify)
+         verify_batch.token_ids_logprobs = [[] for _ in reqs_to_verify]
+         
+@@ -439,92 +361,19 @@ class LLM42Info:
+                 verify_batch.sampling_info.deterministic_indices = torch.repeat_interleave(
+                     verify_batch.sampling_info.deterministic_indices, tokens_per_request, dim=0
+                 )
+-        out_cache_locs = []
+-        padding_offset = 0  # Track offset into allocated padding cache locations
+-        
++        cache_parts = []
++        offset = 0
+         for i, req in enumerate(reqs_to_verify):
+-            # IMPORTANT: current_seq_len is the number of KV positions that have been written.
+-            # With N output tokens:
+-            #   - output_ids[0] from prefill (KV at positions 0 to origin_input_len-1)
+-            #   - output_ids[1..N-1] from N-1 decode steps
+-            #   - Decode step i writes KV for output_ids[i-1] at position origin_input_len + i - 1
+-            #   - Last KV written at position: origin_input_len + (N-1) - 1 = origin_input_len + N - 2
+-            #   - Total KV positions: origin_input_len + N - 1
+-            # The last output token (output_ids[N-1]) hasn't had its KV written yet!
+-            current_seq_len = len(req.origin_input_ids) + len(req.output_ids) - 1
+-            context_idx = len(req.origin_input_ids) + req.llm42_verified_tokens - 1
+-            actual_len = self.output_lens[i]
+-            padded_len = self.padded_lens[i]
+-            padding_count = self.padding_counts[i]
+-            
+-            if context_idx >= current_seq_len:
+-                logger.error(
+-                    f"ERROR: context_idx {context_idx} >= current_seq_len {current_seq_len} "
+-                    f"for req {req.rid}. This indicates a logic error."
+-                )
+-                raise RuntimeError(
+-                    f"Attempting to access unallocated cache position {context_idx} "
+-                    f"when only {current_seq_len} positions have been allocated"
+-                )
+-            
+-            # Context token cache location
+-            context_cache_loc = verify_batch.req_to_token_pool.req_to_token[req.req_pool_idx, context_idx]
+-            out_cache_locs.append(context_cache_loc.item())
+-
+-            # For non-padded case: we need actual_len - 1 more cache locations
+-            # For padded case: we need (actual_len - 1) + padding_count = padded_len - 1 new cache locations
+-            #
+-            # Input structure:
+-            #   Non-padded: [context, token_0, ..., token_{n-2}] = n tokens (where n = actual_len)
+-            #   Padded:     [context, token_0, ..., token_{n-2}, dummy_0, ..., dummy_{p-1}] 
+-            #               = 1 + (n-1) + p = padded_len tokens (where n = actual_len, p = padding_count)
+-            #
+-            # Note: For actual_len=1, input is [context] + [0 actual tokens] + [window_size-1 dummies]
+-            
+-            start_idx = len(req.origin_input_ids) + req.llm42_verified_tokens
+-            
+-            # CRITICAL: Always reuse the SAME cache locations that decode wrote to!
+-            # Verification must overwrite decode KV at the exact same physical slots
+-            # so that attention (which reads via page_table = req_to_token) sees the
+-            # verification KV instead of the old decode KV.
+-            #
+-            # Previously, padded case used newly allocated padding_cache_locs, which
+-            # caused verification to write to different slots than page_table reads from.
+-            
+-            # Number of cache locations needed after context (padded_len - 1)
+-            num_cache_after_context = padded_len - 1
+-            end_idx = min(start_idx + num_cache_after_context, current_seq_len)
+-            
+-            if start_idx < end_idx:
+-                output_cache_locs = verify_batch.req_to_token_pool.req_to_token[req.req_pool_idx, start_idx:end_idx]
+-
+-                # Check for invalid 0 values which indicate unallocated positions.
+-                # This mirrors the old fork's diagnostic — log error but do NOT
+-                # replace, because replacing out_cache_loc without also updating
+-                # the page_table (built from req_to_token in init_forward_metadata)
+-                # causes attention to read stale KV from slot 0 while the model
+-                # writes fresh KV to the replacement slot → garbage output.
+-                output_list = output_cache_locs.tolist()
+-                for j, loc in enumerate(output_list):
+-                    if loc == 0:
+-                        logger.error(
+-                            f"[LLM42_VERIFY] Found invalid slot 0 at position {start_idx + j} "
+-                            f"in req_to_token! (req {req.rid})"
+-                        )
+-                
+-                out_cache_locs.extend(output_list)
+-            
+-            # For positions beyond current_seq_len (padding for incomplete sequences),
+-            # we need to allocate new cache slots
+-            remaining_needed = num_cache_after_context - (end_idx - start_idx)
+-            if remaining_needed > 0 and self.padding_cache_locs is not None:
+-                padding_locs = self.padding_cache_locs[padding_offset:padding_offset + remaining_needed]
+-                out_cache_locs.extend(padding_locs.tolist())
+-                padding_offset += remaining_needed
+-        
+-        # Convert real request data to tensors first
+-        real_input_ids = torch.tensor(input_ids, dtype=torch.int64, device=device)
+-        real_cache_locs = torch.tensor(out_cache_locs, dtype=torch.int64, device=device)
++            count = self.padding_counts[i]
++            padding = self.padding_cache_locs[offset:offset + count] if count else None
++            row = verify_batch.req_to_token_pool.req_to_token[req.req_pool_idx]
++            cache_parts.append(kv_write_slots(
++                row, len(req.origin_input_ids), req.llm42_verified_tokens,
++                self.output_lens[i], self.padded_lens[i], padding,
++            ))
++            offset += count
++        real_input_ids = verify_batch.input_ids
++        real_cache_locs = torch.cat(cache_parts).to(torch.int64)
+         real_req_pool_indices = torch.tensor(req_pool_indices, dtype=torch.int64, device=device)
+         real_prefix_lens = torch.tensor(prefix_lens_list, dtype=torch.int64, device=device)
+         real_output_lens = torch.tensor(output_lens, dtype=torch.int64, device=device)
+@@ -669,138 +518,19 @@ class LLM42Info:
+     # Token comparison and rollback
+     # ------------------------------------------------------------------
+ 
+-    def first_mismatch_position(
+-        self,
+-        original_ids: List[int],
+-        verified_ids: List[int],
+-    ) -> int:
+-        """Return the index of the first divergent token (or ``min_len`` if all match)."""
+-        min_len = min(len(original_ids), len(verified_ids))
+-        if min_len == 0:
+-            return 0
+-        
+-        # Use numpy for faster vectorized comparison
+-        orig_arr = np.asarray(original_ids[:min_len])
+-        verify_arr = np.asarray(verified_ids[:min_len])
+-        mismatches = np.where(orig_arr != verify_arr)[0]
+-        
+-        if len(mismatches) > 0:
+-            return int(mismatches[0])
+-        return min_len
+-
+-    def verify_and_compare(
+-        self,
+-        reqs: List[Req],
+-        verified_token_ids: torch.Tensor,
+-        verified_logprobs: Optional[torch.Tensor] = None,
+-        mismatch_percentage: Optional[float] = None,
+-    ):
+-        """Compare decode-phase tokens with verification outputs and apply rollback.
+-
+-        For each real request (dummy entries are skipped), this method:
+-
+-        1. Finds the first token that differs between the decode output and the
+-           verifier output.
+-        2. Truncates ``req.output_ids`` to discard everything after the mismatch.
+-        3. Appends the verifier-generated token at the mismatch position,
+-           guaranteeing at least one new consistent token per pass.
+-
+-        Padding tokens (identified via ``padding_masks``) are excluded from the
+-        comparison.
+-
+-        Args:
+-            reqs: Real requests that were verified (no dummies).
+-            verified_token_ids: Token IDs produced by the verification pass.
+-            verified_logprobs: Corresponding log-probabilities (optional).
+-            mismatch_percentage: If set (0–100), synthetically inject a mismatch
+-                to force exactly ``ceil(pct/100 * window_size)`` tokens to be
+-                rolled back.  Used for benchmarking overhead.
+-
+-        Returns:
+-            List of ``(mismatch_position, tokens_rolled_back)`` per request.
+-        """
+-        
+-        verified_token_ids = verified_token_ids.tolist() if isinstance(verified_token_ids, torch.Tensor) else verified_token_ids
+-        verified_logprobs_list = verified_logprobs.tolist() if isinstance(verified_logprobs, torch.Tensor) else verified_logprobs
+-        original_ids = self.original_outputs.tolist()
+-        rollback_info = []
++    def verify_and_compare(self, reqs, verified_token_ids, skip_mismatch=100.0):
++        """Commit genuine verifier predictions or the designated ablation policy."""
++        predictions = verified_token_ids.tolist()
+         offset = 0
+-        
+-        # Only process real requests (first num_real_requests entries)
+-        # Dummy entries are skipped - their outputs are ignored
+-        num_to_process = min(len(reqs), self.num_real_requests)
+-        
+-        for i in range(num_to_process):
+-            req = reqs[i]
+-            padded_len = self.padded_lens[i]
+-            actual_len = self.output_lens[i]  # Only compare actual tokens, not padding
+-            padding_mask = self.padding_masks[i]
+-            
+-            # Extract only the real (non-padded) tokens for comparison
+-            orig_output = [original_ids[offset + j] for j in range(padded_len) if padding_mask[j]]
+-            verify_output_full = verified_token_ids[offset : offset + padded_len]
+-            verify_output = [verify_output_full[j] for j in range(padded_len) if padding_mask[j]]
+-            
+-            # Also extract logprobs for real tokens only
+-            if verified_logprobs_list is not None:
+-                verify_logprobs_full = verified_logprobs_list[offset : offset + padded_len]
+-                verify_logprobs = [verify_logprobs_full[j] for j in range(padded_len) if padding_mask[j]]
+-            else:
+-                verify_logprobs = None
+-            
+-            mismatch_pos = self.first_mismatch_position(orig_output, verify_output)
+-            
+-            tokens_to_rollback = len(orig_output) - mismatch_pos
+-            
+-            # If mismatch_percentage is set, ALWAYS inject mismatch at calculated position
+-            # This overrides any natural mismatch to ensure exactly X% rollback
+-            if mismatch_percentage is not None and len(orig_output) > 0:
+-                # Calculate mismatch position to rollback ceil(X% * window_size) tokens
+-                window_size = len(orig_output)
+-                tokens_to_rollback = math.ceil(mismatch_percentage / 100.0 * window_size)
+-                mismatch_pos = window_size - tokens_to_rollback
+-            
+-            if tokens_to_rollback > 0:
+-                req.output_ids = req.output_ids[:-tokens_to_rollback]
+-                
+-                if verify_logprobs is not None and req.output_token_logprobs_val is not None:
+-                    # Replace logprobs for ALL verified tokens (up to and including mismatch)
+-                    req.output_token_logprobs_val = req.output_token_logprobs_val[:-actual_len]
+-                    req.output_token_logprobs_idx = req.output_token_logprobs_idx[:-actual_len]
+-                    
+-                    # Add verified logprobs up to mismatch position
+-                    req.output_token_logprobs_val.extend(verify_logprobs[:mismatch_pos])
+-                    req.output_token_logprobs_idx.extend(verify_output[:mismatch_pos])
+-                
+-                req.finished_reason = None
+-
+-                if mismatch_pos < len(verify_output):
+-                    req.output_ids.append(verify_output[mismatch_pos])
+-                    
+-                    if verify_logprobs is not None and req.output_token_logprobs_val is not None:
+-                        req.output_token_logprobs_val.append(verify_logprobs[mismatch_pos])
+-                        req.output_token_logprobs_idx.append(verify_output[mismatch_pos])
+-                    
+-                    tokens_to_rollback -= 1
+-                
+-                rollback_info.append((mismatch_pos, tokens_to_rollback))
+-            else:
+-                # No rollback needed, but still replace with verified logprobs and token IDs
+-                if verify_logprobs is not None and req.output_token_logprobs_val is not None:
+-                    # Replace logprobs for ALL verified tokens
+-                    req.output_token_logprobs_val = req.output_token_logprobs_val[:-actual_len]
+-                    req.output_token_logprobs_idx = req.output_token_logprobs_idx[:-actual_len]
+-                    
+-                    # Add verified logprobs and token IDs
+-                    req.output_token_logprobs_val.extend(verify_logprobs)
+-                    req.output_token_logprobs_idx.extend(verify_output)
+-                
+-                rollback_info.append((mismatch_pos, 0))
+-
+-            # Update send_output_token_logprobs_offset to match the new logprobs length
+-            # This is critical for streaming output to work correctly after verification
+-            if verify_logprobs is not None and req.output_token_logprobs_val is not None:
+-                req.send_output_token_logprobs_offset = len(req.output_token_logprobs_val)
+-            offset += padded_len  # Advance by padded length
+-        
+-        return rollback_info
++        results = []
++        for i, req in enumerate(reqs):
++            n = self.output_lens[i]
++            actual = predictions[offset:offset + n]
++            forced_reject = None
++            if skip_mismatch == 0:
++                forced_reject = 0
++            elif skip_mismatch < 100:
++                forced_reject = math.ceil(skip_mismatch * n / 100)
++            results.append(commit_window(req, actual, forced_reject=forced_reject))
++            offset += self.padded_lens[i]
++        return results
+diff --git a/python/sglang/srt/llm42/llm42_worker.py b/python/sglang/srt/llm42/llm42_worker.py
+index 1dcd300ea41cbb87627a2dc5abef3e8e2c9d83b5..e1588ee287c4c427d67fb7129f663cd6730d42ce 100755
+--- a/python/sglang/srt/llm42/llm42_worker.py
++++ b/python/sglang/srt/llm42/llm42_worker.py
+@@ -1,6 +1,7 @@
+ # Copyright (c) Microsoft Corporation.
+ # Licensed under the MIT License.
+ # ==============================================================================
++# Modified for infra-42: selective deterministic serving.
+ """Scheduler-level verification worker for the LLM-42 DVR protocol.
+ 
+ This module provides two classes:
+@@ -25,6 +26,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+ import torch
+ 
+ from sglang.srt.llm42.llm42_info import LLM42Info
++from sglang.srt.llm42.service_contract import select_groups
+ from sglang.srt.managers.utils import GenerationBatchResult
+ from sglang.srt.model_executor.forward_batch_info import ForwardMode
+ 
+@@ -70,6 +72,18 @@ class FixedSizeVerificationPool:
+         self.device = device
+         self.req_to_token_pool = req_to_token_pool
+         
++        if fixed_size < 1 or window_size < 1 or token_to_kv_pool_allocator.page_size != 1:
++            raise ValueError("infra-42 requires positive G/W and page_size=1")
++        self.dummy_cache_locs = None
++        self._padding_cache_pool_allocated = None
++        self._allocated_pool_indices = None
++        try:
++            self._allocate(fixed_size, window_size, req_to_token_pool, token_to_kv_pool_allocator, device)
++        except Exception:
++            self.free(token_to_kv_pool_allocator)
++            raise
++
++    def _allocate(self, fixed_size, window_size, req_to_token_pool, token_to_kv_pool_allocator, device):
+         # Pre-allocate dummy input_ids (N * window_size tokens)
+         total_dummy_tokens = fixed_size * window_size
+         self.dummy_input_ids = torch.full(
+@@ -83,11 +97,6 @@ class FixedSizeVerificationPool:
+         # Each dummy request needs window_size cache slots
+         slots_needed = fixed_size * window_size
+         
+-        # Handle page size alignment
+-        page_size = token_to_kv_pool_allocator.page_size
+-        if page_size > 1:
+-            slots_needed = ((slots_needed + page_size - 1) // page_size) * page_size
+-        
+         self.dummy_cache_locs = token_to_kv_pool_allocator.alloc(slots_needed)
+         if self.dummy_cache_locs is None or len(self.dummy_cache_locs) == 0:
+             raise RuntimeError(
+@@ -108,10 +117,10 @@ class FixedSizeVerificationPool:
+         allocated_pool_indices = req_to_token_pool.free_slots[:fixed_size]
+         req_to_token_pool.free_slots = req_to_token_pool.free_slots[fixed_size:]
+         
++        self._allocated_pool_indices = allocated_pool_indices
+         self.dummy_req_pool_indices = torch.tensor(
+             allocated_pool_indices, dtype=torch.int64, device=device
+         )
+-        self._allocated_pool_indices = allocated_pool_indices  # Keep for freeing
+         
+         # Write dummy cache locations into req_to_token_pool for each dummy request
+         # Each dummy request gets window_size consecutive cache slots
+@@ -140,23 +149,13 @@ class FixedSizeVerificationPool:
+         # is fixed_size * (window_size - 1).
+         max_padding_slots = fixed_size * (window_size - 1)
+         if max_padding_slots > 0:
+-            padding_slots_to_alloc = max_padding_slots
+-            if page_size > 1:
+-                padding_slots_to_alloc = (
+-                    (max_padding_slots + page_size - 1) // page_size
+-                ) * page_size
+-            self.padding_cache_pool = token_to_kv_pool_allocator.alloc(padding_slots_to_alloc)
++            self.padding_cache_pool = token_to_kv_pool_allocator.alloc(max_padding_slots)
+             if self.padding_cache_pool is None or len(self.padding_cache_pool) == 0:
+                 raise RuntimeError(
+-                    f"Failed to allocate {padding_slots_to_alloc} KV cache slots for padding pool. "
++                    f"Failed to allocate {max_padding_slots} KV cache slots for padding pool. "
+                     f"Consider reducing llm42_verify_batch_size or increasing KV cache size."
+                 )
+-            # Trim to exact amount needed (discard page-alignment surplus)
+-            if len(self.padding_cache_pool) > max_padding_slots:
+-                self._padding_cache_pool_allocated = self.padding_cache_pool
+-                self.padding_cache_pool = self.padding_cache_pool[:max_padding_slots]
+-            else:
+-                self._padding_cache_pool_allocated = self.padding_cache_pool
++            self._padding_cache_pool_allocated = self.padding_cache_pool
+         else:
+             self.padding_cache_pool = None
+             self._padding_cache_pool_allocated = None
+@@ -295,6 +294,9 @@ class LLM42Worker:
+         req_to_token_pool = None,
+         token_to_kv_pool_allocator = None,
+         window_size: int = 32,
++        group_policy: str = "upstream-fill",
++        profile_verification: bool = False,
++        audit_kv_dir: Optional[str] = None,
+     ):
+         """
+         Initialize the deterministic verification worker.
+@@ -323,6 +325,12 @@ class LLM42Worker:
+         self.fixed_requests_per_verify = fixed_requests_per_verify
+         self.metrics_collector = metrics_collector
+         self.skip_mismatch = skip_mismatch
++        self.group_policy = group_policy
++        self.profile_verification = profile_verification
++        self.kv_audit = None
++        if audit_kv_dir:
++            from sglang.srt.llm42.kv_audit import KVAudit
++            self.kv_audit = KVAudit(audit_kv_dir, target_worker)
+         
+         # Initialize fixed-size verification pool if allocators are provided
+         # (they may be None here, in which case init_fixed_pool() will be called later)
+@@ -335,7 +343,11 @@ class LLM42Worker:
+             "verify_forward_passes": 0,
+             "verify_total_reqs": 0,
+             "verify_total_tokens": 0,
++            "verify_dummy_rows": 0,
++            "verify_padding_tokens": 0,
+         }
++        if profile_verification:
++            self.stats["verify_elapsed_ms"] = 0.0
+         if req_to_token_pool is not None and token_to_kv_pool_allocator is not None:
+             self._init_fixed_pool(
+                 req_to_token_pool, 
+@@ -355,24 +367,11 @@ class LLM42Worker:
+         Can be called during __init__ or later via init_fixed_pool() if
+         allocators weren't available at construction time.
+         """
+-        try:
+-            self.fixed_pool = FixedSizeVerificationPool(
+-                fixed_size=self.fixed_requests_per_verify,
+-                window_size=self._window_size,
+-                req_to_token_pool=req_to_token_pool,
+-                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+-                device=device,
+-            )
+-            logger.info(
+-                f"Fixed-size verification enabled: batch_size={self.fixed_requests_per_verify}, "
+-                f"window_size={self._window_size}"
+-            )
+-        except Exception as e:
+-            logger.warning(
+-                f"Failed to initialize fixed-size verification pool: {e}. "
+-                f"Falling back to variable-size batches."
+-            )
+-    
++        self.fixed_pool = FixedSizeVerificationPool(
++            self.fixed_requests_per_verify, self._window_size, req_to_token_pool,
++            token_to_kv_pool_allocator, device,
++        )
++
+     def init_fixed_pool(
+         self,
+         req_to_token_pool,
+@@ -414,7 +413,8 @@ class LLM42Worker:
+             GenerationBatchResult object
+         """
+ 
+-        self.stats["decode_steps"] += 1
++        if model_worker_batch.forward_mode.is_decode():
++            self.stats["decode_steps"] += 1
+         return self.target_worker.forward_batch_generation(model_worker_batch, **kwargs)
+ 
+     def check_and_verify_deterministic_requests(
+@@ -440,306 +440,70 @@ class LLM42Worker:
+             List of (req, tokens_rolled_back) tuples for requests that had rollback.
+             The caller should use this to free KV cache slots.
+         """
+-        if batch.reqs is None:
+-            return []
+-        
+-        # Collect all deterministic requests and identify which ones need verification
+-        all_det_reqs = []
+-        at_least_one_ready = False
+-        
+-        for req in batch.reqs:
+-            if not req.is_deterministic:
+-                continue
+-
+-            # Skip requests that were retracted between the forward pass and
+-            # result processing (overlap scheduler race: retract_decode sets
+-            # req_pool_idx=None on the shared Req object while the previous
+-            # batch copy still references it).
+-            if req.req_pool_idx is None or req.is_retracted:
+-                continue
+-            
+-            # Calculate unverified tokens
+-            output_len = len(req.output_ids)
+-            unverified_tokens = output_len - req.llm42_verified_tokens
+-            
+-            if unverified_tokens <= 0:
+-                continue
+-            
+-            all_det_reqs.append(req)
+-            
+-            # Check if this request triggers verification
+-            is_finished = req.finished_reason is not None
+-            if is_finished or unverified_tokens >= self._window_size:
+-                at_least_one_ready = True
+-        
+-        if not at_least_one_ready:
++        if not batch.reqs:
+             return []
+-        
+-        # Fixed-size batch mode: run with exactly fixed_size requests per batch
+-        if self.fixed_pool is not None:
+-            fixed_size = self.fixed_pool.fixed_size
+-            
+-            # Separate ready and not-ready requests
+-            ready_reqs = []
+-            not_ready_reqs = []
+-            for req in all_det_reqs:
+-                output_len = len(req.output_ids)
+-                unverified_tokens = output_len - req.llm42_verified_tokens
+-                is_finished = req.finished_reason is not None
+-                if is_finished or unverified_tokens >= self._window_size:
+-                    ready_reqs.append(req)
+-                else:
+-                    not_ready_reqs.append(req)
+-            
+-            all_rollback_results = []
+-            
+-            # Process all ready requests in batches of exactly fixed_size
+-            # Each batch: ready requests first, then not-ready to fill, then dummies
+-            ready_idx = 0
+-            not_ready_idx = 0
+-            
+-            while ready_idx < len(ready_reqs):
+-                batch_reqs = []
+-                
+-                # Add ready requests up to fixed_size
+-                while len(batch_reqs) < fixed_size and ready_idx < len(ready_reqs):
+-                    batch_reqs.append(ready_reqs[ready_idx])
+-                    ready_idx += 1
+-                
+-                # Fill remaining slots with not-ready requests
+-                while len(batch_reqs) < fixed_size and not_ready_idx < len(not_ready_reqs):
+-                    batch_reqs.append(not_ready_reqs[not_ready_idx])
+-                    not_ready_idx += 1
+-                
+-                # Calculate dummies needed for remaining slots
+-                num_dummies = max(0, fixed_size - len(batch_reqs))
+-                
+-                rollback_results = self._verify_fixed_batch(batch, batch_reqs, num_dummies)
+-                all_rollback_results.extend(rollback_results)
+-            
+-            return all_rollback_results
+-        
+-        # Variable-size batch mode: only verify ready requests
+-        reqs_to_verify = []
+-        for req in all_det_reqs:
+-            output_len = len(req.output_ids)
+-            unverified_tokens = output_len - req.llm42_verified_tokens
+-            is_finished = req.finished_reason is not None
+-            if is_finished or unverified_tokens >= self._window_size:
+-                reqs_to_verify.append(req)
+-        
+-        if reqs_to_verify:
+-            return self._verify_deterministic_requests_batched(
+-                batch, reqs_to_verify, self.always_align, self.fixed_requests_per_verify
+-            )
+-        return []
+-    
+-    def _verify_fixed_batch(
+-        self,
+-        original_batch: Union[ScheduleBatch, ModelWorkerBatch],
+-        real_reqs: List[Req],
+-        num_dummies: int,
+-    ) -> List[Tuple[Req, int]]:
+-        """Verify a fixed-size batch (real requests + dummy padding).
+-
+-        Thin wrapper around :meth:`_run_verification` that adds dummy entries
+-        from the pre-allocated :class:`FixedSizeVerificationPool`.
+-        """
+-        return self._run_verification(
+-            original_batch,
+-            real_reqs,
+-            force_include_all=True,
+-            num_dummies=num_dummies,
++        pool = self.fixed_pool
++        if pool is None:
++            raise RuntimeError("The fixed DVR verification pool was not initialized")
++        corrections = []
++        # A resumed/finished batch can have more than one window pending. Drain
++        # ready windows before releasing a finished request.
++        while groups := select_groups(batch.reqs, pool.window_size, pool.fixed_size, self.group_policy):
++            for group in groups:
++                corrections.extend(self._run_verification(batch, group))
++        return corrections
++
++    def _run_verification(self, batch, reqs):
++        pool = self.fixed_pool
++        width = pool.window_size
++        dummy_count = pool.fixed_size - len(reqs)
++        info = LLM42Info.from_requests(reqs, always_align=True, force_include_all=True, window_size=width)
++        info.append_dummy_entries(dummy_count, width)
++        if info.total_padding_cache_slots:
++            info.set_padding_cache_locs(pool.get_padding_cache_locs(info.total_padding_cache_slots))
++        dummy_ids, dummy_slots, dummy_rows = pool.get_dummy_data(dummy_count)
++        verify_batch = info.prepare_verify_batch(
++            batch, reqs, dummy_ids, dummy_slots, dummy_rows, dummy_count, width,
++            pool.get_dummy_sampling_tensors(dummy_count),
+         )
+-
+-    def _verify_deterministic_requests_batched(
+-        self,
+-        original_batch: Union[ScheduleBatch, ModelWorkerBatch],
+-        reqs: List[Req],
+-        always_align: bool = True,
+-        max_requests: Optional[int] = None,
+-    ) -> List[Tuple[Req, int]]:
+-        """Verify requests in variable-size chunks of at most ``max_requests``."""
+-        if max_requests is None or len(reqs) <= max_requests:
+-            return self._run_verification(original_batch, reqs)
+-
+-        all_rollback_results = []
+-        for i in range(0, len(reqs), max_requests):
+-            all_rollback_results.extend(
+-                self._run_verification(original_batch, reqs[i:i + max_requests])
+-            )
+-        return all_rollback_results
+-
+-    # ------------------------------------------------------------------
+-    # Core verification pipeline (shared by fixed-size and variable-size)
+-    # ------------------------------------------------------------------
+-
+-    def _run_verification(
+-        self,
+-        original_batch: Union[ScheduleBatch, ModelWorkerBatch],
+-        reqs: List[Req],
+-        force_include_all: bool = False,
+-        num_dummies: int = 0,
+-    ) -> List[Tuple[Req, int]]:
+-        """Run the full verify-and-rollback pipeline for a single batch.
+-
+-        This is the single implementation behind both ``_verify_fixed_batch``
+-        (grouped verification with dummies) and the variable-size path.
+-
+-        Args:
+-            original_batch: Decode-phase batch (provides KV pools etc.).
+-            reqs: Real requests to verify.
+-            force_include_all: If True, include requests even if they have not
+-                yet accumulated ``window_size`` unverified tokens (used for
+-                fixed-size batches where partial requests are padded).
+-            num_dummies: Number of dummy requests to append from the
+-                :class:`FixedSizeVerificationPool` (0 for variable-size path).
+-
+-        Returns:
+-            List of ``(req, tokens_rolled_back)`` for requests that were
+-            rolled back.
+-        """
+-        try:
+-            # 1. Build verification metadata
+-            llm42_info = LLM42Info.from_requests(
+-                reqs,
+-                always_align=self.always_align,
+-                force_include_all=force_include_all,
+-                window_size=self._window_size,
+-            )
+-
+-            if num_dummies > 0:
+-                llm42_info.append_dummy_entries(num_dummies, self.fixed_pool.window_size)
+-
+-            # 2. Assign pre-allocated padding KV cache slots (or allocate on the fly
+-            #    for the variable-size path which has no fixed_pool)
+-            if llm42_info.total_padding_cache_slots > 0:
+-                if self.fixed_pool is not None:
+-                    padding_locs = self.fixed_pool.get_padding_cache_locs(
+-                        llm42_info.total_padding_cache_slots
+-                    )
+-                    llm42_info.set_padding_cache_locs(padding_locs)
+-                else:
+-                    alloc_ok = llm42_info.allocate_padding_kv_cache(
+-                        original_batch.token_to_kv_pool_allocator
+-                    )
+-                    if not alloc_ok:
+-                        logger.error(
+-                            "FATAL: Padding KV cache allocation failed during LLM-42 verification. "
+-                            "This breaks the fixed-batch-shape invariant required for deterministic inference. "
+-                            "The server will shut down to prevent silent non-determinism."
+-                        )
+-                        import os, signal
+-                        os.kill(os.getpid(), signal.SIGTERM)
+-
+-            # 3. Build the verification ScheduleBatch
+-            if num_dummies > 0:
+-                dummy_input_ids, dummy_cache_locs, dummy_req_pool_indices = (
+-                    self.fixed_pool.get_dummy_data(num_dummies)
+-                )
+-                dummy_sampling_tuple = self.fixed_pool.get_dummy_sampling_tensors(num_dummies)
+-                verify_batch = llm42_info.prepare_verify_batch(
+-                    original_batch,
+-                    reqs,
+-                    dummy_input_ids=dummy_input_ids,
+-                    dummy_cache_locs=dummy_cache_locs,
+-                    dummy_req_pool_indices=dummy_req_pool_indices,
+-                    num_dummies=num_dummies,
+-                    window_size=self.fixed_pool.window_size,
+-                    dummy_sampling_tuple=dummy_sampling_tuple,
+-                )
+-            else:
+-                verify_batch = llm42_info.prepare_verify_batch(original_batch, reqs)
+-
+-            # 4. Run verification forward pass
+-            verify_model_worker_batch = verify_batch.get_model_worker_batch()
+-            verify_output = self.target_worker.forward_batch_generation(verify_model_worker_batch)
+-            self.stats["verify_forward_passes"] += 1
+-            self.stats["verify_total_reqs"] += len(reqs)
+-            self.stats["verify_total_tokens"] += sum(getattr(llm42_info, "output_lens", []))
+-            verified_token_ids = verify_output.next_token_ids
+-            verified_logprobs = verify_output.logits_output.next_token_logprobs
+-
+-            # 5. Compare outputs and determine rollbacks
+-            if self.skip_mismatch >= 100.0:
+-                rollback_info = llm42_info.verify_and_compare(
+-                    reqs, verified_token_ids, verified_logprobs
+-                )
+-            elif self.skip_mismatch <= 0.0:
+-                rollback_info = [
+-                    (len(req.output_ids) - req.llm42_verified_tokens, 0)
+-                    for req in reqs
+-                ]
+-            else:
+-                rollback_info = llm42_info.verify_and_compare(
+-                    reqs, verified_token_ids, verified_logprobs,
+-                    mismatch_percentage=self.skip_mismatch,
+-                )
+-
+-            # 6. Collect rollback results and update per-request stats
+-            rollback_results = []
+-            for req_idx, (req, info) in enumerate(zip(reqs, rollback_info)):
+-                req.llm42_num_verification_windows += 1
+-                if info is not None and info[1] > 0:
+-                    req.llm42_num_rollbacks += 1
+-                    req.llm42_tokens_rolled_back += info[1]
+-                    if self.metrics_collector:
+-                        self.metrics_collector.increment_rollbacks(info[1])
+-                    rollback_results.append((req, info[1]))
+-                    # After rollback, output_ids has been truncated — mark
+-                    # everything remaining as verified.
+-                    req.llm42_verified_tokens = len(req.output_ids)
+-                else:
+-                    # No rollback.  Advance by the number of tokens that were
+-                    # actually verified (may be < total unverified if truncated
+-                    # to window_size in fixed-batch mode).
+-                    tokens_verified = llm42_info.output_lens[req_idx] if req_idx < len(llm42_info.output_lens) else 0
+-                    req.llm42_verified_tokens += tokens_verified
+-
+-            if rollback_results:
+-                rolled_back_reqs = {req for req, _ in rollback_results}
+-                self._update_batch_state(original_batch, rolled_back_reqs)
+-
+-            # 7. Release verification-batch tensor references
+-            self._cleanup_verify_batch(verify_batch)
+-
+-            # 8. Free temporary KV cache for padding (only for variable-size path;
+-            #    fixed_pool padding is pre-allocated and reused)
+-            if llm42_info.total_padding_cache_slots > 0 and self.fixed_pool is None:
+-                llm42_info.free_padding_kv_cache(
+-                    original_batch.token_to_kv_pool_allocator
+-                )
+-
+-            return rollback_results
+-
+-        except Exception as e:
+-            if 'llm42_info' in locals() and llm42_info.total_padding_cache_slots > 0 and self.fixed_pool is None:
+-                try:
+-                    llm42_info.free_padding_kv_cache(
+-                        original_batch.token_to_kv_pool_allocator
+-                    )
+-                except Exception:
+-                    pass
+-            logger.error(f"Error during verification: {e}")
+-            raise
+-
+-    @staticmethod
+-    def _cleanup_verify_batch(verify_batch):
+-        """Null out tensor references on a verification batch to free GPU memory."""
+-        verify_batch.out_cache_loc = None
+-        verify_batch.input_ids = None
+-        verify_batch.seq_lens = None
+-        verify_batch.seq_lens_cpu = None
+-        verify_batch.req_pool_indices = None
+-        if hasattr(verify_batch, 'sampling_info') and verify_batch.sampling_info is not None:
+-            verify_batch.sampling_info.temperatures = None
+-            verify_batch.sampling_info.top_ps = None
+-            verify_batch.sampling_info.top_ks = None
+-            verify_batch.sampling_info.min_ps = None
+-            verify_batch.sampling_info.sampling_seed = None
+-            verify_batch.sampling_info.deterministic_indices = None
+-        verify_batch.req_to_token_pool = None
+-        verify_batch.token_to_kv_pool_allocator = None
++        inputs = verify_batch.get_model_worker_batch()
++        if self.kv_audit:
++            audit = self.kv_audit.before(reqs, info, batch, inputs, width)
++        if self.profile_verification:
++            start = torch.cuda.Event(enable_timing=True)
++            end = torch.cuda.Event(enable_timing=True)
++            start.record()
++        result = self.target_worker.forward_batch_generation(inputs)
++        if self.profile_verification:
++            end.record()
++            end.synchronize()
++            self.stats["verify_elapsed_ms"] += start.elapsed_time(end)
++        real_tokens = sum(info.output_lens)
++        self.stats["verify_forward_passes"] += 1
++        self.stats["verify_total_reqs"] += len(reqs)
++        self.stats["verify_total_tokens"] += real_tokens
++        self.stats["verify_dummy_rows"] += dummy_count
++        self.stats["verify_padding_tokens"] += len(reqs) * width - real_tokens
++
++        if self.kv_audit:
++            self.kv_audit.replay(audit, inputs, result.next_token_ids, width)
++        decisions = info.verify_and_compare(reqs, result.next_token_ids, self.skip_mismatch)
++        corrections = []
++        for req, decision in zip(reqs, decisions):
++            req.llm42_num_verification_windows += 1
++            if decision.corrected:
++                req.llm42_num_rollbacks += 1
++                req.llm42_corrected_tokens += 1
++                req.llm42_discarded_candidates += decision.discarded
++                req.llm42_tokens_rolled_back += decision.released
++                if self.metrics_collector:
++                    self.metrics_collector.increment_rollbacks(decision.released)
++                corrections.append((req, decision.released))
++        if corrections:
++            self._update_batch_state(batch, {req for req, _ in corrections})
++        if self.kv_audit:
++            self.kv_audit.finish(audit, reqs, batch, decisions)
++        return corrections
+ 
+     def _update_batch_state(self, batch: Union[ScheduleBatch, ModelWorkerBatch],
+                            rolled_back_reqs: set = None):
+diff --git a/python/sglang/srt/llm42/service_contract.py b/python/sglang/srt/llm42/service_contract.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..216145f5af84a7d09f35887233be4d977cabc144
+--- /dev/null
++++ b/python/sglang/srt/llm42/service_contract.py
+@@ -0,0 +1,138 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Request, grouping and commit semantics of the infra-42 native service."""
++
++from dataclasses import dataclass
++
++
++def validate_request(obj, defaults=None):
++    """Check raw values before SGLang normalizes temperature and batch fields."""
++    raw = obj.sampling_params or {}
++    if isinstance(raw, list):
++        for params in raw:
++            flag = params.get("is_deterministic", False)
++            if type(flag) is not bool or flag:
++                raise ValueError("DVR expects one request and one boolean is_deterministic")
++        return
++    params = {**(defaults or {}), **raw}
++    strict = params.get("is_deterministic", False)
++    if type(strict) is not bool:
++        raise ValueError("is_deterministic must be a boolean")
++    if not strict:
++        return
++    if isinstance(getattr(obj, "text", None), list) or (
++        getattr(obj, "input_ids", None) and isinstance(obj.input_ids[0], list)
++    ):
++        raise ValueError("Send one deterministic request per /generate message")
++    if params.get("temperature", 1.0) != 0 and params.get("top_k", -1) != 1:
++        raise ValueError("DVR requires greedy sampling (temperature=0 or top_k=1)")
++    neutral = {
++        "top_p": 1.0, "min_p": 0, "min_new_tokens": 0, "n": 1,
++        "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0,
++    }
++    for name, value in neutral.items():
++        if params.get(name, value) != value:
++            raise ValueError(f"DVR requires {name}={value}")
++    for name in ("stop", "stop_regex", "json_schema", "regex", "ebnf", "structural_tag",
++                 "custom_params", "logit_bias"):
++        if params.get(name):
++            raise ValueError(f"DVR does not support {name}")
++    for name in ("return_logprob", "return_hidden_states", "return_routed_experts",
++                 "custom_logit_processor", "session_params", "return_entropy",
++                 "input_embeds", "image_data", "video_data", "audio_data", "lora_path",
++                 "token_ids_logprob", "top_logprobs_num"):
++        if getattr(obj, name, None):
++            raise ValueError(f"DVR does not support {name}")
++    if params.get("max_new_tokens") == 0:
++        raise ValueError("DVR requires at least one output token")
++
++
++def select_groups(reqs, window, size, policy):
++    """Keep rank-local input order and dispatch only when a real window is due."""
++    if window < 1 or size < 1 or policy not in ("ready-only", "upstream-fill"):
++        raise ValueError("Invalid DVR verification geometry or group policy")
++    ready, partial = [], []
++    for req in reqs:
++        if not req.is_deterministic or req.is_retracted or req.req_pool_idx is None:
++            continue
++        pending = len(req.output_ids) - req.llm42_verified_tokens
++        if pending <= 0:
++            continue
++        if pending >= window or req.finished_reason is not None:
++            ready.append(req)
++        elif policy == "upstream-fill":
++            partial.append(req)
++    groups = [ready[start:start + size] for start in range(0, len(ready), size)]
++    if groups:
++        groups[-1].extend(partial[:size - len(groups[-1])])
++    return groups
++
++
++@dataclass(frozen=True)
++class CommitResult:
++    corrected: bool
++    matched: int
++    discarded: int
++    released: int
++    verified: int  # newly committed positions, including the correction
++
++
++def commit_window(req, verified, *, forced_reject=None):
++    """Commit verified IDs at the absolute cursor. Leave a matching overhang pending."""
++    start = req.llm42_verified_tokens
++    n = len(verified)
++    old_length = len(req.output_ids)
++    if not 0 < n <= old_length - start:
++        raise ValueError("Verification window exceeds the pending output")
++    match = next((j for j, token in enumerate(verified)
++                  if token != req.output_ids[start + j]), n)
++    if forced_reject is not None:
++        match = n - forced_reject
++    if match == n:
++        req.llm42_verified_tokens += n
++        return CommitResult(False, n, 0, 0, n)
++    discarded = old_length - (start + match)
++    req.output_ids[start + match:] = [verified[match]]
++    req.llm42_verified_tokens = len(req.output_ids)
++    req.finished_reason = None
++    req.finished_len = None
++    return CommitResult(True, match, discarded, discarded - 1, match + 1)
++
++
++def kv_write_slots(row, prompt_len, committed, actual, window, padding):
++    """Use existing physical slots for real inputs and reserved slots for right padding."""
++    import torch
++
++    anchor = prompt_len + committed - 1
++    real = row[anchor:anchor + actual]
++    if real.numel() != actual:
++        raise ValueError("Verified input lies outside its request KV row")
++    if window == actual:
++        return real
++    if padding is None or padding.numel() < window - actual:
++        raise ValueError("Insufficient padding KV slots for fixed verification")
++    return torch.cat((real, padding[:window - actual].to(real.dtype)))
++
++
++def verification_page_table(rows, prefixes, writes, max_len):
++    """FA3 reads exactly the slots the verifier writes, including near context limits."""
++    import torch
++    import torch.nn.functional as F
++
++    # Advanced indexing in the caller gives a private copy. The persistent page table
++    # never gains ownership of dummy slots. Only temporary sequence lengths may extend.
++    if rows.shape[1] < max_len:
++        rows = F.pad(rows, (0, max_len - rows.shape[1]))
++    width = writes.shape[1]
++    columns = prefixes[:, None] + torch.arange(width, device=rows.device)
++    rows.scatter_(1, columns.long(), writes.to(rows.dtype))
++    return rows
++
++
++def pop_response(state, incremental):
++    """Coalesce slow-consumer notifications while retaining every committed delta ID."""
++    pending, state.out_list = state.out_list, []
++    latest = pending[-1]
++    if incremental and len(pending) > 1:
++        latest = dict(latest)
++        latest["output_ids"] = [token for part in pending for token in part["output_ids"]]
++    return latest
+diff --git a/python/sglang/srt/managers/detokenizer_manager.py b/python/sglang/srt/managers/detokenizer_manager.py
+index 08cb17d36018401561e48512e9f12824103c5002..7b10e07fe04220a1e4f0e6f2cb0329421e502c62 100644
+--- a/python/sglang/srt/managers/detokenizer_manager.py
++++ b/python/sglang/srt/managers/detokenizer_manager.py
+@@ -11,6 +11,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ # ==============================================================================
++# Modified for infra-42: selective deterministic serving.
+ """DetokenizerManager is a process that detokenizes the token ids."""
+ 
+ import dataclasses
+@@ -379,6 +380,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
+             spec_verify_ct=recv_obj.spec_verify_ct,
+             spec_accepted_tokens=recv_obj.spec_accepted_tokens,
+             spec_acceptance_histogram=recv_obj.spec_acceptance_histogram,
++            llm42_discarded_candidates=recv_obj.llm42_discarded_candidates,
++            llm42_corrected_tokens=recv_obj.llm42_corrected_tokens,
++            llm42_decode_tokens=recv_obj.llm42_decode_tokens,
+             llm42_num_rollbacks=recv_obj.llm42_num_rollbacks,
+             llm42_tokens_rolled_back=recv_obj.llm42_tokens_rolled_back,
+             llm42_num_verification_windows=recv_obj.llm42_num_verification_windows,
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+index e0560f6c8e012f4c043a87483296368357bd2848..bba42d22352ab683d06fbef24eb3fd6f2f90781d 100644
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -11,6 +11,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ # ==============================================================================
++# Modified for infra-42: selective deterministic serving.
+ """
+ The definition of objects transferred between different
+ processes (TokenizerManager, DetokenizerManager, Scheduler).
+@@ -124,6 +125,9 @@ class SpeculativeDecodingMetricsMixin:
+     spec_acceptance_histogram: List[List[int]]
+ 
+     # Deterministic verification stats (LLM-42 DVR)
++    llm42_discarded_candidates: List[int]
++    llm42_corrected_tokens: List[int]
++    llm42_decode_tokens: List[int]
+     llm42_num_rollbacks: List[int]
+     llm42_tokens_rolled_back: List[int]
+     llm42_num_verification_windows: List[int]
+diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang/srt/managers/multi_tokenizer_mixin.py
+index 38eab8ace7a002a6b28d8a52171ab37d08356279..3a0eb2655b13f3c35354bdc2fb530cf2da348ed4 100644
+--- a/python/sglang/srt/managers/multi_tokenizer_mixin.py
++++ b/python/sglang/srt/managers/multi_tokenizer_mixin.py
+@@ -1,3 +1,4 @@
++# Modified for infra-42: selective deterministic serving.
+ from __future__ import annotations
+ 
+ # Copyright 2023-2024 SGLang Team
+@@ -125,6 +126,9 @@ def _handle_output_by_index(output, i):
+         new_output = BatchTokenIDOutput(
+             rids=[output.rids[i]],
+             spec_verify_ct=_extract_field_by_index(output, "spec_verify_ct", i),
++            llm42_discarded_candidates=_extract_field_by_index(output, "llm42_discarded_candidates", i),
++            llm42_corrected_tokens=_extract_field_by_index(output, "llm42_corrected_tokens", i),
++            llm42_decode_tokens=_extract_field_by_index(output, "llm42_decode_tokens", i),
+             llm42_num_rollbacks=_extract_field_by_index(
+                 output, "llm42_num_rollbacks", i
+             ),
+@@ -231,6 +235,9 @@ def _handle_output_by_index(output, i):
+         new_output = BatchStrOutput(
+             rids=[output.rids[i]],
+             spec_verify_ct=_extract_field_by_index(output, "spec_verify_ct", i),
++            llm42_discarded_candidates=_extract_field_by_index(output, "llm42_discarded_candidates", i),
++            llm42_corrected_tokens=_extract_field_by_index(output, "llm42_corrected_tokens", i),
++            llm42_decode_tokens=_extract_field_by_index(output, "llm42_decode_tokens", i),
+             llm42_num_rollbacks=_extract_field_by_index(
+                 output, "llm42_num_rollbacks", i
+             ),
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index 70159f0145bccbdb8f5f30a479616eb3eb71db6d..4c66d838857f1e8b1077a9af89133a909571ca9d 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -1,3 +1,4 @@
++# Modified for infra-42: selective deterministic serving.
+ from __future__ import annotations
+ 
+ import enum
+@@ -782,6 +783,9 @@ class Req(ReqDllmMixin):
+         # LLM-42 DVR state (§4.2, arXiv:2601.17768)
+         self.is_deterministic: bool = sampling_params.is_deterministic
+         self.llm42_verified_tokens: int = 0
++        self.llm42_discarded_candidates: int = 0
++        self.llm42_corrected_tokens: int = 0
++        self.llm42_decode_tokens: int = 0
+         self.llm42_num_rollbacks: int = 0
+         self.llm42_tokens_rolled_back: int = 0
+         self.llm42_num_verification_windows: int = 0
+@@ -1913,10 +1917,13 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+         if len(sorted_indices) <= 1 and not self.check_decode_mem(
+             selected_indices=sorted_indices
+         ):
+-            # Retracting loops ends and still not enough memory
+-            raise ValueError(
+-                "Out of memory even after retracting all other requests in the decode batch."
+-            )
++            idx = sorted_indices[-1]
++            last = self.reqs[idx]
++            if not (server_args.enable_llm42 and last.is_deterministic and last.llm42_verified_tokens):
++                raise ValueError("Out of memory even after retracting all other requests in the decode batch.")
++            sorted_indices.pop()
++            retracted_reqs.append(last)
++            self.release_req(idx, 0, server_args)
+ 
+         self.filter_batch(keep_indices=sorted_indices)
+ 
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 936c12dd0eb6497d414e544e5890251c9e022b48..99d046e94aa1228bf1b6b88fe0e1fda4bbc2a50c 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -11,6 +11,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ # ==============================================================================
++# Modified for infra-42: selective deterministic serving.
+ """A scheduler that manages a tensor parallel GPU worker."""
+ 
+ import faulthandler
+@@ -381,26 +382,8 @@ class Scheduler(
+         # Track reserved req_to_token_pool slots (for dummy requests in fixed-size batches)
+         self.reserved_req_pool_slots = 0
+ 
+-        # Initialize the fixed-size verification pool for grouped verification (§4.3).
+-        # This pre-allocates KV cache slots and req_to_token entries for dummy requests
+-        # so that every verification pass has identical batch shape (position-invariant).
+-        # Must run after init_cache_with_memory_pool() since it allocates from the KV pool.
+         if self.server_args.enable_llm42:
+-            from sglang.srt.llm42.llm42_worker import LLM42Worker
+-            if isinstance(self.model_worker, LLM42Worker):
+-                self.model_worker.init_fixed_pool(
+-                    req_to_token_pool=self.req_to_token_pool,
+-                    token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+-                    window_size=self.server_args.llm42_window_size,
+-                    device=self.device,
+-                )
+-                # Track reserved slots for memory leak check
+-                if self.model_worker.fixed_pool is not None:
+-                    reserved = len(self.model_worker.fixed_pool.dummy_cache_locs)
+-                    if self.model_worker.fixed_pool._padding_cache_pool_allocated is not None:
+-                        reserved += len(self.model_worker.fixed_pool._padding_cache_pool_allocated)
+-                    self.reserved_kv_slots = reserved
+-                    self.reserved_req_pool_slots = self.model_worker.fixed_pool.fixed_size
++            self._reserve_llm42_pool()
+ 
+         # Init running status
+         self.init_running_status()
+@@ -622,6 +605,9 @@ class Scheduler(
+                 fixed_requests_per_verify=self.server_args.llm42_verify_batch_size,
+                 metrics_collector=getattr(self, 'metrics_collector', None),
+                 skip_mismatch=self.server_args.llm42_skip_mismatch,
++                group_policy=self.server_args.llm42_group_policy,
++                profile_verification=self.server_args.llm42_profile_verification,
++                audit_kv_dir=self.server_args.llm42_audit_kv_dir,
+             )
+             logger.info(
+                 f"Deterministic verification worker enabled with llm42_window_size={self.server_args.llm42_window_size}, "
+@@ -1736,6 +1722,12 @@ class Scheduler(
+                 )
+ 
+     def _add_request_to_queue(self, req: Req, is_retracted: bool = False):
++        if self.server_args.enable_llm42 and req.is_deterministic and req.is_retracted and req.llm42_verified_tokens:
++            # release_req has already returned this row's KV to its allocator.
++            # Re-prefilling the committed output would use a different shape.
++            reason = FINISH_ABORT("Committed deterministic KV was evicted", HTTPStatus.SERVICE_UNAVAILABLE, "KVCapacityError")
++            self.send_to_tokenizer.send_output(AbortReq(rid=req.rid, finished_reason=reason.to_json()), req)
++            return
+         if self.disaggregation_mode == DisaggregationMode.NULL:
+             if not self._set_or_validate_priority(req):
+                 return
+@@ -2347,6 +2339,9 @@ class Scheduler(
+         if batch.batch_size() < initial_bs:
+             batch.batch_is_full = False
+ 
++        # All victims can be deterministic if even the final row has no KV.
++        if batch.is_empty():
++            return batch
+         # Update batch tensors
+         batch.prepare_for_decode()
+         return batch
+@@ -2705,6 +2700,17 @@ class Scheduler(
+             )
+         return no_request
+ 
++    def _reserve_llm42_pool(self):
++        self.model_worker.init_fixed_pool(
++            self.req_to_token_pool, self.token_to_kv_pool_allocator,
++            self.server_args.llm42_window_size, self.device,
++        )
++        pool = self.model_worker.fixed_pool
++        self.reserved_kv_slots = len(pool.dummy_cache_locs)
++        if pool._padding_cache_pool_allocated is not None:
++            self.reserved_kv_slots += len(pool._padding_cache_pool_allocated)
++        self.reserved_req_pool_slots = pool.fixed_size
++
+     def flush_cache(self):
+         """Flush the memory pool and cache."""
+         if self._is_no_request():
+@@ -2713,6 +2719,11 @@ class Scheduler(
+             self.tree_cache.reset()
+             self.req_to_token_pool.clear()
+             self.token_to_kv_pool_allocator.clear()
++            if self.server_args.enable_llm42:
++                # clear() returned every row and physical KV slot to the allocator.
++                # Drop obsolete handles and reserve a fresh disjoint fixed pool.
++                self.model_worker.fixed_pool = None
++                self._reserve_llm42_pool()
+             self.grammar_manager.clear()
+             self.reset_metrics()
+ 
+diff --git a/python/sglang/srt/managers/scheduler_output_processor_mixin.py b/python/sglang/srt/managers/scheduler_output_processor_mixin.py
+index 2ca1d77032e7fb7edce6cf23af3484df23c5de7d..ad1a7c3fe46308bb01f061d16a3134f0f67f635d 100644
+--- a/python/sglang/srt/managers/scheduler_output_processor_mixin.py
++++ b/python/sglang/srt/managers/scheduler_output_processor_mixin.py
+@@ -1,3 +1,4 @@
++# Modified for infra-42: selective deterministic serving.
+ from __future__ import annotations
+ 
+ import logging
+@@ -17,6 +18,7 @@ from sglang.srt.managers.io_struct import (
+ )
+ from sglang.srt.managers.schedule_batch import (
+     BaseFinishReason,
++    FINISH_ABORT,
+     Req,
+     RequestStage,
+     ScheduleBatch,
+@@ -467,6 +469,7 @@ class SchedulerOutputProcessorMixin:
+             new_accepted_len = 1
+             if batch.spec_algorithm.is_none():
+                 req.output_ids.append(next_token_id)
++                req.llm42_decode_tokens += 1
+                 # LLM-42: Append logprobs BEFORE verification so that verify_and_compare()
+                 # can replace them with verified values on mismatch
+                 if (self.server_args.enable_llm42 and req.is_deterministic
+@@ -496,6 +499,11 @@ class SchedulerOutputProcessorMixin:
+             self._mamba_prefix_cache_update(req, batch, result, i)
+ 
+             req.check_finished(new_accepted_len)
++            if self.server_args.enable_llm42 and req.is_deterministic and isinstance(req.finished_reason, FINISH_ABORT):
++                # A cancelled request exposes no pending output. The original KV
++                # allocation counters remain intact until release_kv_cache below.
++                del req.output_ids[req.llm42_verified_tokens:]
++                req.finished_len = req.llm42_verified_tokens
+ 
+             if req.finished():
+                 # LLM-42: defer caching for deterministic requests until after verification
+@@ -566,6 +574,8 @@ class SchedulerOutputProcessorMixin:
+ 
+             # Free KV cache slots for the rolled-back token positions
+             for req, tokens_rolled_back in rollback_results:
++                if not tokens_rolled_back:
++                    continue
+                 # The corrected token occupies the last position in output_ids;
+                 # free KV slots for the discarded positions after it.
+                 start_free_pos = len(req.origin_input_ids) + max(len(req.output_ids) - 1, 0)
+@@ -1001,6 +1011,9 @@ class SchedulerOutputProcessorMixin:
+         spec_verify_ct = []
+         spec_accepted_tokens = []
+         spec_acceptance_histogram = []
++        llm42_discarded_candidates = []
++        llm42_corrected_tokens = []
++        llm42_decode_tokens = []
+         llm42_num_rollbacks = []
+         llm42_tokens_rolled_back = []
+         llm42_num_verification_windows = []
+@@ -1171,6 +1184,9 @@ class SchedulerOutputProcessorMixin:
+                     spec_accepted_tokens.append(req.spec_accepted_tokens)
+                     spec_acceptance_histogram.append(req.spec_acceptance_histogram)
+ 
++                llm42_discarded_candidates.append(req.llm42_discarded_candidates)
++                llm42_corrected_tokens.append(req.llm42_corrected_tokens)
++                llm42_decode_tokens.append(req.llm42_decode_tokens)
+                 llm42_num_rollbacks.append(req.llm42_num_rollbacks)
+                 llm42_tokens_rolled_back.append(req.llm42_tokens_rolled_back)
+                 llm42_num_verification_windows.append(req.llm42_num_verification_windows)
+@@ -1276,6 +1292,9 @@ class SchedulerOutputProcessorMixin:
+                     spec_verify_ct=spec_verify_ct,
+                     spec_accepted_tokens=spec_accepted_tokens,
+                     spec_acceptance_histogram=spec_acceptance_histogram,
++                    llm42_discarded_candidates=llm42_discarded_candidates,
++                    llm42_corrected_tokens=llm42_corrected_tokens,
++                    llm42_decode_tokens=llm42_decode_tokens,
+                     llm42_num_rollbacks=llm42_num_rollbacks,
+                     llm42_tokens_rolled_back=llm42_tokens_rolled_back,
+                     llm42_num_verification_windows=llm42_num_verification_windows,
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 4f70e3015f9f84dbd8b25570072dbde84de9db38..be24c29b667c215d1269260266b4b771015ceb2e 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -11,6 +11,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ # ==============================================================================
++# Modified for infra-42: selective deterministic serving.
+ """TokenizerManager is a process that tokenizes the text."""
+ 
+ import asyncio
+@@ -495,6 +496,10 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
+         created_time = obj.received_time if obj.received_time else time.time()
+         self.auto_create_handle_loop()
+ 
++        if (self.server_args.enable_llm42 and isinstance(obj, GenerateReqInput)
++                and not (request is not None and getattr(request.state, "llm42_request_validated", False))):
++            from sglang.srt.llm42.service_contract import validate_request
++            validate_request(obj, self.preferred_sampling_params)
+         # Normalize the request
+         obj.normalize_batch_and_arguments()
+         if self.enable_trace:
+@@ -1104,6 +1109,7 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
+         request: Optional[fastapi.Request] = None,
+     ):
+         """Wait for the response of one request."""
++        from sglang.srt.llm42.service_contract import pop_response
+         # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
+         is_stream = getattr(obj, "stream", False)
+         while True:
+@@ -1125,9 +1131,7 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
+                     )
+                 continue
+ 
+-            out = state.out_list[-1]
+-
+-            state.out_list = []
++            out = pop_response(state, self.server_args.stream_output and is_stream)
+             if state.finished:
+                 # For non-streaming cases, response has not been sent yet (`response_sent_to_client_ts` has not been set yet).
+                 # Record response sent time right before we log finished results and metrics.
+@@ -1532,6 +1536,9 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
+                 )
+                 # Add LLM-42 deterministic verification stats
+                 if hasattr(recv_obj, "llm42_num_rollbacks") and recv_obj.llm42_num_rollbacks:
++                    meta_info["llm42_discarded_candidates"] = recv_obj.llm42_discarded_candidates[i]
++                    meta_info["llm42_corrected_tokens"] = recv_obj.llm42_corrected_tokens[i]
++                    meta_info["llm42_decode_tokens"] = recv_obj.llm42_decode_tokens[i]
+                     meta_info["llm42_num_rollbacks"] = recv_obj.llm42_num_rollbacks[i]
+                     meta_info["llm42_tokens_rolled_back"] = recv_obj.llm42_tokens_rolled_back[i]
+                     meta_info["llm42_num_verification_windows"] = recv_obj.llm42_num_verification_windows[i]
+@@ -2190,8 +2197,9 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
+ 
+         output_ids = state.output_ids
+         meta_info["completion_tokens"] = len(output_ids)
+-        if is_stream:
+-            output_ids = [output_ids[-1]] if len(output_ids) > 0 else []
++        if is_stream and self.server_args.stream_output:
++            # Incremental events contain only IDs not yet returned to the client.
++            output_ids = output_ids[state.last_output_offset:]
+         out = {
+             "text": state.text,
+             "output_ids": output_ids,
+diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
+index 48c2ca20ab8522cbda194de3fa1546224e1024ab..72f78b772855ebf73b91d3c6353ca177a208bd8a 100644
+--- a/python/sglang/srt/model_executor/forward_batch_info.py
++++ b/python/sglang/srt/model_executor/forward_batch_info.py
+@@ -11,6 +11,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ # ==============================================================================
++# Modified for infra-42: selective deterministic serving.
+ """
+ Store information about a forward batch.
+ 
+@@ -513,6 +514,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+             )
+             if ret.positions is None:
+                 ret.positions = positions
++                if ret.forward_mode.is_target_llm42_verify():
++                    # Only dummy query positions can exceed the accepted context.
++                    ret.positions.clamp_max_(model_runner.model_config.context_len - 1)
+             ret.extend_prefix_lens_cpu = batch.extend_prefix_lens
+             ret.extend_seq_lens_cpu = batch.extend_seq_lens
+             ret.extend_logprob_start_lens_cpu = batch.extend_logprob_start_lens
+diff --git a/python/sglang/srt/server_args.py b/python/sglang/srt/server_args.py
+index a8532b35c12731424b423af5debf8d98c0124a76..5f0def0894bdd4cdc1fa9a17ca5032749371be68 100644
+--- a/python/sglang/srt/server_args.py
++++ b/python/sglang/srt/server_args.py
+@@ -11,6 +11,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ # ==============================================================================
++# Modified for infra-42: selective deterministic serving.
+ """The arguments of the server."""
+ 
+ from __future__ import annotations
+@@ -637,6 +638,9 @@ class ServerArgs:
+     #                  3=batch_invariant+native_rmsnorm+triton_attention (forces triton backend)
+     #   enable_llm42: LLM-42 DVR — decode with fast kernels, verify with fixed-shape reductions
+     enable_llm42: int = 0
++    llm42_group_policy: str = "upstream-fill"
++    llm42_profile_verification: bool = False
++    llm42_audit_kv_dir: Optional[str] = None
+     llm42_window_size: int = 64             # tokens decoded before verification
+     llm42_verify_batch_size: int = 8        # requests per verification batch (grouped verification)
+     llm42_skip_mismatch: float = 100.0      # 100.0=normal, 0.0=skip all rollbacks, X=inject X% rollback
+@@ -2728,6 +2732,21 @@ class ServerArgs:
+             # TODO remove this environment variable as a whole
+             os.environ["SGLANG_ENABLE_DETERMINISTIC_INFERENCE"] = "1"
+ 
++        if self.enable_llm42:
++            if self.llm42_window_size < 1 or self.llm42_verify_batch_size < 1:
++                raise ValueError("DVR requires positive window and group sizes")
++            if self.llm42_group_policy not in ("ready-only", "upstream-fill"):
++                raise ValueError("Unsupported DVR group policy")
++            if not 0 <= self.llm42_skip_mismatch <= 100:
++                raise ValueError("DVR mismatch control must be in [0, 100]")
++            if self.page_size not in (None, 1):
++                raise ValueError("infra-42 DVR requires --page-size 1")
++            if self.attention_backend not in (None, "fa3"):
++                raise ValueError("infra-42 DVR implements the verification page table for FA3")
++            self.attention_backend = "fa3"
++            if not self.disable_overlap_schedule or not self.disable_radix_cache or self.chunked_prefill_size != -1:
++                raise ValueError("DVR requires --disable-overlap-schedule --disable-radix-cache --chunked-prefill-size -1")
++
+         if self.enable_deterministic_inference and self.enable_llm42:
+             raise ValueError(
+                 "--enable-deterministic-inference and --enable-llm42 are mutually exclusive. "
+@@ -4799,6 +4818,11 @@ class ServerArgs:
+             "2=batch_invariant+native_rmsnorm, "
+             "3=non-batch-invariant (default CUDA in verification).",
+         )
++        parser.add_argument("--llm42-group-policy", choices=("upstream-fill", "ready-only"),
++                            default=ServerArgs.llm42_group_policy)
++        parser.add_argument("--llm42-audit-kv-dir", help="New directory for per-rank physical KV probe records.")
++        parser.add_argument("--llm42-profile-verification", action="store_true",
++                            help="Synchronize CUDA events to time verification forwards.")
+         parser.add_argument(
+             "--llm42-window-size",
+             type=int,
