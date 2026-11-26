@@ -8,7 +8,11 @@ ROOT = Path(__file__).resolve().parent.parent
 LOCK = json.loads((ROOT / "upstream.lock").read_text(encoding="utf-8"))
 UPSTREAM_SHA = LOCK["commit"]
 PROFILE = "h100-tp4"
-MODELS = ("llama31-8b", "k2-think-v2")
+QWEN_MODEL = "qwen3-235b-thinking-2507"
+QWEN_PROFILE = "h100-tp8"
+MODEL_PROFILES = {"llama31-8b": PROFILE, "k2-think-v2": PROFILE, QWEN_MODEL: QWEN_PROFILE}
+MODELS = tuple(MODEL_PROFILES)
+PROFILES = (QWEN_PROFILE, PROFILE)
 MODES = ("fast", "global", "upstream-dvr", "upstream-fill", "ready-only")
 PATCH = ROOT / "patches" / "engine.patch"
 
@@ -17,8 +21,12 @@ def engine_root():
     return Path(os.getenv("MIXDET_ENGINE_ROOT", ROOT / ".cache" / "engines")).resolve()
 
 
-def load_profile(model, profile=PROFILE):
-    if profile != PROFILE or model not in MODELS:
+def load_profile(model, profile=None):
+    if model not in MODEL_PROFILES:
+        raise ValueError(f"Unknown model: {model}")
+    if profile is None:
+        profile = MODEL_PROFILES[model]
+    if profile != MODEL_PROFILES[model]:
         raise ValueError(f"Unknown model/profile: {model}/{profile}")
     base = ROOT / "configs" / profile
     settings = json.loads((base / "common.json").read_text(encoding="utf-8"))

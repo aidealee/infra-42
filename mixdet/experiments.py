@@ -10,8 +10,8 @@ from pathlib import Path
 from statistics import median
 
 from . import client
-from .metrics import check_responses, compare, summarize
-from .profiles import MODES, MODELS, ROOT, load_profile, write_json
+from .metrics import check_responses, compare, server_load, summarize
+from .profiles import MODES, MODELS, QWEN_MODEL, ROOT, load_profile, write_json
 from .trace import (
     SIZES,
     corpus,
@@ -49,7 +49,7 @@ def identity(args):
     }
 
 
-def service(args, mode, directory, w=64, g=8, profiling=False, audit=False):
+def service(args, mode, directory, w=64, g=8, profiling=False, audit=False, **extra):
     from .engine import running_server
 
     directory.mkdir(parents=True, exist_ok=True)
@@ -64,6 +64,7 @@ def service(args, mode, directory, w=64, g=8, profiling=False, audit=False):
         profile_verification=profiling,
         cumulative=True,
         **options,
+        **extra,
     )
 
 
@@ -77,8 +78,15 @@ def measure(base, rows, specs, directory, *, online=False, concurrency=64, strea
     return results
 
 
-def warmup(base, rows):
-    samples = [{**row, "id": "warm-" + row["id"], "budget": 67} for row in rows[:4]]
+def warmup(base, rows, context_limit=None):
+    samples = [
+        {
+            **row,
+            "id": "warm-" + row["id"],
+            "budget": min(67, context_limit - len(row["input_ids"])) if context_limit else 67,
+        }
+        for row in rows[:4]
+    ]
     specs = schedule(samples, 42, 0.5)
     check_responses(client.replay(base, samples, specs), specs)
 
@@ -167,6 +175,7 @@ def cell_id(c):
     return (
         f"r{c['repeat']}-{c['mode']}-g{c['g']}w{c['w']}-{c['dataset']}"
         f"-p{c['ratio']:g}-q{c['qps'] if c['qps'] is not None else 'offline'}"
+        + (f"-c{c['admission']}-{c['pattern']}" if "admission" in c else "")
     )
 
 
@@ -179,13 +188,30 @@ def counter_diff(before, after):
     return delta
 
 
-def complete_cell(path, key):
+def server_evidence_matches(cell_dir, record):
+    hashes = record.get("server_hashes", {})
+    if set(hashes) != {"server-capacity.json", "server-launch.json"}:
+        return False
+    root = cell_dir.parent / record["server"]
+    return all(
+        (root / name).is_file() and file_hash(root / name) == digest for name, digest in hashes.items()
+    )
+
+
+def complete_cell(path, key, require_server=False, require_queue=False):
     if not path.is_file():
         return False
     rec = read_json(path)
     if rec.get("status") != "ok" or rec.get("identity") != key:
         return False
     raw_dir = path.parent / rec["attempt"]
+    if (require_server or "server_hashes" in rec) and not server_evidence_matches(path.parent, rec):
+        return False
+    if require_queue or "loads_sha256" in rec:
+        if not (raw_dir / "loads.json").is_file() or file_hash(raw_dir / "loads.json") != rec.get(
+            "loads_sha256"
+        ):
+            return False
     return all(
         (raw_dir / name).is_file() and file_hash(raw_dir / name) == rec.get(field)
         for name, field in (
@@ -198,6 +224,10 @@ def complete_cell(path, key):
 
 def bench_command(args):
     env_check(args)
+    if args.model == QWEN_MODEL:
+        from . import qwen_experiments as q
+
+        return q.bench(args)
     llama_rates = [12.0, 14.0, 16.0, 18.0]
     rates = llama_rates if args.model == "llama31-8b" else ["0.50×fast", "0.75×fast", "0.90×fast"]
     if args.dry_run:
@@ -230,6 +260,10 @@ def bench_command(args):
             args, data["sharegpt"], {k: v for k, v in ident.items() if k not in ("repeats", "suite")}
         )
     planned = list(cells(args.suite, args.repeats, rates))
+    return run_bench(args, data, meta, ident, planned)
+
+
+def run_bench(args, data, meta, ident, planned):
     manifest = {"kind": "gpu-benchmark", "identity": ident, "cells": planned}
     key = fingerprint(manifest)
     directory = Path(args.resume) if args.resume else Path(args.runs) / run_id(args.suite)
@@ -241,37 +275,95 @@ def bench_command(args):
         write_json(manifest_file, manifest)
     print(directory, flush=True)
     failed = 0
-    for (rep, mode, g, w), group in itertools.groupby(
-        planned, key=lambda c: (c["repeat"], c["mode"], c["g"], c["w"])
+    for (rep, mode, g, w, admission), group in itertools.groupby(
+        planned, key=lambda c: (c["repeat"], c["mode"], c["g"], c["w"], c.get("admission"))
     ):
-        pending = [c for c in group if not complete_cell(directory / cell_id(c) / "result.json", key)]
+        pending = [
+            c
+            for c in group
+            if not complete_cell(
+                directory / cell_id(c) / "result.json",
+                key,
+                require_server=bool(admission),
+                require_queue=bool(admission and c["qps"] is not None),
+            )
+        ]
         if not pending:
+            continue
+        blocked = ident.get("blocked", {}).get(f"{mode}-w{w}g{g}c{admission}")
+        if blocked:
+            for cell in pending:
+                write_json(
+                    directory / cell_id(cell) / "result.json",
+                    {"status": "blocked", "identity": key, "error": blocked},
+                )
+            failed += len(pending)
             continue
         boot = directory / "servers" / run_id(f"r{rep}-{mode}-g{g}w{w}")
         try:
-            with service(args, mode, boot, w, g, args.suite == "profile") as base:
+            extra = {"admission": admission} if admission else {}
+            with service(
+                args, mode, boot, w, g, args.suite in ("profile", "qwen-profile"), **extra
+            ) as base:
+                evidence = {}
+                if admission:
+                    evidence["server_hashes"] = {
+                        f: file_hash(boot / f) for f in ("server-capacity.json", "server-launch.json")
+                    }
                 for c in pending:
                     cell_dir = directory / cell_id(c)
                     attempt = cell_dir / run_id("attempt")
                     ds, qps = c["dataset"], c["qps"]
                     rows = data[ds]
                     specs = schedule(rows, args.seed, c["ratio"], qps, natural=qps is not None)
+                    if c.get("pattern") == "staggered":
+                        for index, spec in enumerate(specs):
+                            spec["arrival_s"] = index * 0.02
                     meta_info = {
                         "identity": key,
                         "attempt": attempt.name,
                         "server": str(boot.relative_to(directory)),
+                        **evidence,
                         "trace_sha256": fingerprint({"inputs": meta["sha256"][ds], "schedule": specs}),
                     }
                     try:
                         write_json(attempt / "schedule.json", specs)
-                        warmup(base, rows)
+                        warmup(base, rows, meta.get("context_limit") if admission else None)
                         dvr = mode not in ("fast", "global")
                         before = client.stats(base) if dvr else {}
-                        events = measure(base, rows, specs, attempt, online=qps is not None)
+                        samples = None
+                        if admission and qps is not None:
+                            from .qwen_experiments import monitored
+
+                            events, samples = monitored(
+                                base, rows, specs, attempt, interval=1.0, online=True
+                            )
+                            meta_info["loads_sha256"] = file_hash(attempt / "loads.json")
+                        else:
+                            events = measure(
+                                base,
+                                rows,
+                                specs,
+                                attempt,
+                                online=qps is not None,
+                                concurrency=admission or 64,
+                            )
                         after = client.stats(base) if dvr else {}
                         diff = counter_diff(before, after)
                         write_json(attempt / "counters.json", {"before": before, "after": after})
                         metrics = summarize(events, specs, mode, diff, g, w, qps)
+                        if samples is not None:
+                            metrics["server_load"] = server_load(samples)
+                        if admission and mode in ("ready-only", "upstream-fill"):
+                            for field in (
+                                "verify_ready_rows",
+                                "verify_partial_rows",
+                                "verify_full_groups",
+                            ):
+                                if field not in diff:
+                                    raise ValueError(f"missing group counter {field}")
+                            if args.suite == "qwen-profile" and diff.get("verify_elapsed_ms", 0) <= 0:
+                                raise ValueError("no verification CUDA timing in profile run")
                         write_json(
                             cell_dir / "result.json",
                             {
@@ -293,6 +385,8 @@ def bench_command(args):
             # Persist boot failures even when no request reached the server.
             for c in pending:
                 path = directory / cell_id(c) / "result.json"
+                if path.is_file() and read_json(path).get("server") == str(boot.relative_to(directory)):
+                    continue
                 if not complete_cell(path, key):
                     write_json(
                         path,
@@ -400,6 +494,10 @@ def audit_command(args):
 
 def verify_command(args):
     env_check(args)
+    if args.model == QWEN_MODEL:
+        from . import qwen_experiments as q
+
+        return q.verify(args)
     if args.audit_kv:
         return audit_command(args)
     if args.dry_run:
@@ -486,6 +584,10 @@ def verify_command(args):
 
 
 def compat_command(args):
+    if args.model == QWEN_MODEL:
+        from . import qwen_experiments as q
+
+        return q.compat(args)
     if args.dry_run:
         print(
             f"compat {args.model}: TP4 load, one token, natural EOS, mixed cross-window, 4K/8K; "
@@ -575,6 +677,8 @@ def rebuild_cell(path, cell, key, meta):
         raise ValueError(result.get("error", "incomplete cell"))
     if result.get("identity") != key:
         raise ValueError("result belongs to a different plan")
+    if "admission" in cell and not server_evidence_matches(path, result):
+        raise ValueError("effective server configuration or raw evidence missing or changed")
     attempt = path / result["attempt"]
     specs = read_json(attempt / "schedule.json")
     trace_hash = fingerprint({"inputs": meta["sha256"][cell["dataset"]], "schedule": specs})
@@ -586,7 +690,7 @@ def rebuild_cell(path, cell, key, meta):
     if file_hash(attempt / "counters.json") != result["counters_sha256"]:
         raise ValueError("scheduler counters no longer match saved fingerprints")
     counts = read_json(attempt / "counters.json")
-    return summarize(
+    metrics = summarize(
         read_events(attempt / "events.jsonl"),
         specs,
         cell["mode"],
@@ -594,7 +698,12 @@ def rebuild_cell(path, cell, key, meta):
         cell["g"],
         cell["w"],
         cell["qps"],
-    ), trace_hash
+    )
+    if "admission" in cell and cell["qps"] is not None:
+        if file_hash(attempt / "loads.json") != result.get("loads_sha256"):
+            raise ValueError("server queue timeline missing or changed")
+        metrics["server_load"] = server_load(read_json(attempt / "loads.json"))
+    return metrics, trace_hash
 
 
 def median_metric(entries, *keys):
@@ -623,16 +732,30 @@ def report_command(args):
     full, lines = (
         [],
         [
-            "# Four-H100 experiment results",
+            "# H100 experiment results",
             "",
             "Per-repeat latency distributions, counters and failure details are in report.json.",
             "",
         ],
     )
     failed = False
+    from . import qwen_experiments as q
+
+    qwen_plans = {
+        p.parent: plan
+        for p in plans
+        if (plan := read_json(p)).get("identity", {}).get("model") == QWEN_MODEL
+    }
+    qwen_sections = q.report_runs(qwen_plans)
     for path in plans:
         plan = read_json(path)
         root = path.parent
+        if root in qwen_sections:
+            record, section, is_failed = qwen_sections[root]
+            full.append(record)
+            lines += section
+            failed |= is_failed
+            continue
         if plan["kind"] != "gpu-benchmark":
             if plan["kind"] not in ("gpu-compat", "gpu-verify", "gpu-audit-kv"):
                 continue
@@ -744,6 +867,24 @@ def report_command(args):
         raise RuntimeError(f"incomplete or failed runs; see {runs / 'report.json'}")
 
 
+def dispatch(args, fn):
+    args.profile = load_profile(args.model, args.profile)["profile"]
+    qwen = args.model == QWEN_MODEL
+    if args.command in ("trace", "verify", "bench"):
+        defaults = {"trace": "main", "verify": "correctness", "bench": "main"}
+        if args.suite is None:
+            args.suite = ("qwen-" if qwen else "") + defaults[args.command]
+        if args.suite.startswith("qwen-") != qwen:
+            raise ValueError("suite does not match model/profile")
+    if not qwen and (
+        getattr(args, "stage", None)
+        or getattr(args, "window_size", None)
+        or getattr(args, "group_size", None)
+    ):
+        raise ValueError("--stage and focused verification shapes apply to the Qwen profile")
+    return fn(args)
+
+
 def register_experiments(subparsers):
     commands = {}
     for name, fn in (
@@ -754,13 +895,13 @@ def register_experiments(subparsers):
         ("report", report_command),
     ):
         p = subparsers.add_parser(name)
-        p.set_defaults(func=fn)
+        p.set_defaults(command=name, func=(fn if name == "report" else lambda a, fn=fn: dispatch(a, fn)))
         commands[name] = p
         if name != "report":
             p.add_argument("--model", choices=MODELS, required=True)
             p.add_argument("--seed", type=int, default=42)
+            p.add_argument("--profile", choices=("h100-tp4", "h100-tp8"))
         if name not in ("report", "trace"):
-            p.add_argument("--profile", choices=("h100-tp4",), default="h100-tp4")
             p.add_argument("--dry-run", action="store_true")
         if name != "trace":
             p.add_argument("--runs", default="runs/gpu")
@@ -769,13 +910,27 @@ def register_experiments(subparsers):
             p.add_argument("--size", choices=SIZES, default="full")
         if name in ("bench", "verify"):
             p.add_argument("--repeats", type=int, default=3)
-    commands["trace"].add_argument("--suite", choices=("main",), default="main")
+    commands["trace"].add_argument("--suite", choices=("main", "qwen-main"))
+    commands["verify"].add_argument("--suite", choices=("correctness", "qwen-correctness"))
+    commands["verify"].add_argument("--window-size", type=int, choices=(32, 64))
+    commands["verify"].add_argument("--group-size", type=int, choices=(8, 16))
+    commands["compat"].add_argument("--stage", choices=("load",))
     commands["verify"].add_argument(
-        "--audit-kv", action="store_true", help="separate four-rank KV replay audit"
+        "--audit-kv", action="store_true", help="separate per-rank KV replay audit"
     )
     commands["trace"].add_argument("--dataset-file", help="local fixed ShareGPT cleaned split")
     commands["bench"].add_argument(
-        "--suite", choices=("upstream", "main", "extended", "ablation", "profile"), default="main"
+        "--suite",
+        choices=(
+            "upstream",
+            "main",
+            "extended",
+            "ablation",
+            "profile",
+            "qwen-main",
+            "qwen-grouping",
+            "qwen-profile",
+        ),
     )
     commands["bench"].add_argument(
         "--resume", metavar="RUN_DIR", help="resume matching complete cells only"

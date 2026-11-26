@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mixdet import client, experiments
+from mixdet import qwen_experiments as qwen
 from mixdet.metrics import check_responses, compare, summarize
 from mixdet.trace import encoded, read_json, schedule
 
@@ -134,13 +135,210 @@ def fixture_replay(_url, rows, specs, *, save=None, **options):
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_online_queue_samples_survive_a_timed_out_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snapshot = {"t": 1.25, "running": 8, "waiting": 2}
+            with (
+                patch.object(qwen, "read_load", return_value=snapshot),
+                patch.object(experiments, "measure", side_effect=ValueError("one request timed out")),
+            ):
+                with self.assertRaisesRegex(ValueError, "timed out"):
+                    qwen.monitored("fixture", [], [], root, online=True)
+            self.assertEqual(read_json(root / "loads.json"), [snapshot])
+            self.assertEqual(read_json(root / "monitor-status.json")["samples"], 1)
+
+    def test_qwen_resume_and_report_reject_swapped_launch_evidence(self):
+        from types import SimpleNamespace
+        from mixdet.profiles import QWEN_MODEL, write_json
+
+        rows = [{"id": "r", "input_ids": [99], "budget": 3}]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = SimpleNamespace(model=QWEN_MODEL, suite="qwen-main", runs=root, seed=42, resume=None)
+            planned = [
+                c
+                for c in qwen.cells("qwen-main", 1, [1.0])
+                if c["mode"] in ("fast", "global") and c["dataset"] == "mixed" and c["ratio"] == 0.0
+            ]
+            meta = {"sha256": {"mixed": "fixture"}}
+            env = dict(model=QWEN_MODEL, suite=args.suite, trace=meta)
+
+            @contextlib.contextmanager
+            def server(args, mode, boot, *rest, **kwargs):
+                self.assertEqual(kwargs["admission"], 8)
+                write_json(boot / "server-launch.json", {"mode": mode, "fixture": True})
+                write_json(boot / "server-capacity.json", {"fixture": True})
+                yield "fixture"
+
+            with (
+                patch.object(experiments, "service", side_effect=server) as service,
+                patch.object(client, "replay", side_effect=fixture_replay),
+                patch.object(qwen, "read_load", return_value={"t": 1.0, "running": 1, "waiting": 0}),
+            ):
+                experiments.run_bench(args, {"mixed": rows}, meta, env, planned)
+                directory = next(root.glob("qwen-main-*"))
+                args.resume = str(directory)
+                experiments.run_bench(args, {"mixed": rows}, meta, env, planned)
+                self.assertEqual(service.call_count, 2)
+                experiments.report_command(args)
+                rebuilt = read_json(root / "report.json")[0]
+                self.assertEqual([c["pairs"]["global"]["ratio"] for c in rebuilt["cells"]], [1.0, 1.0])
+                self.assertEqual(rebuilt["cells"][0]["metrics"]["server_load"]["max_active"], 1)
+                p = next(directory.rglob("server-capacity.json"))
+                write_json(p, {"fixture": "changed"})
+                with self.assertRaises(RuntimeError):
+                    experiments.report_command(args)
+                experiments.run_bench(args, {"mixed": rows}, meta, env, planned)
+                self.assertEqual(service.call_count, 3)
+
+    def test_latest_config_specific_gate_respects_failed_rerun(self):
+        from types import SimpleNamespace
+        from mixdet.profiles import write_json
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(qwen, "gate_identity", return_value="env"),
+        ):
+            root = Path(temp)
+            args = SimpleNamespace(runs=root)
+            config = ("global", 32, 8, 8)
+            key = qwen.config_key(*config)
+            plan = dict(kind="qwen-correctness", gate_identity="env", configs=[key])
+            passed = dict(
+                status="ok",
+                gate_identity="env",
+                config=key,
+                summary={"observed_variation": True, "restarts": 3},
+            )
+            write_json(root / "a" / "plan.json", plan)
+            write_json(root / "a" / key / "gate.json", passed)
+            self.assertTrue(qwen.require_gates(args, [config], ("correctness",)))
+            write_json(root / "b" / "plan.json", plan)
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                qwen.require_gates(args, [config], ("correctness",))
+            write_json(root / "b" / key / "gate.json", {**passed, "status": "failed"})
+            with self.assertRaisesRegex(ValueError, "failed"):
+                qwen.require_gates(args, [config], ("correctness",))
+
+    def test_qwen_matrix_and_closed_loop_group_capacity(self):
+        main = list(qwen.cells("qwen-main", 3, [1.0, 2.0, 3.0]))
+        self.assertEqual(len(main), 315)
+        self.assertEqual(len({experiments.cell_id(c) for c in main}), len(main))
+        self.assertEqual({c["admission"] for c in main}, {8})
+        self.assertEqual({c["dataset"] for c in main if c["qps"]}, {"mixed"})
+        trials = list(qwen.cells("qwen-grouping", 1, []))
+        self.assertEqual(len(trials), 20)
+        self.assertEqual(
+            {(c["w"], c["g"], c["pattern"]) for c in trials if c["admission"] == 16},
+            {(w, g, s) for w, g in ((32, 16), (64, 8)) for s in ("aligned", "staggered")},
+        )
+        cli = argparse.ArgumentParser()
+        experiments.register_experiments(cli.add_subparsers())
+        args = cli.parse_args(
+            ["bench", "--model", "qwen3-235b-thinking-2507", "--suite", "main", "--dry-run"]
+        )
+        with self.assertRaisesRegex(ValueError, "suite"):
+            args.func(args)
+
+    def test_qwen_rejects_wrong_pair_and_preserves_shape_free_baseline(self):
+        row = dict(
+            comparison_identity="sha",
+            repeat=1,
+            dataset="sharegpt",
+            ratio=0.1,
+            qps=None,
+            admission=8,
+            pattern="closed",
+            trace_sha256="trace",
+            metrics={"output_tok_s": 6},
+            status="ok",
+            run="grouping",
+            mode="ready-only",
+            w=64,
+            g=8,
+        )
+        ref = {**row, "run": "main", "mode": "global", "w": 32, "metrics": {"output_tok_s": 3}}
+        references = {(qwen.pair_key(ref), "global"): [ref]}
+        self.assertEqual(qwen.paired_ratio(row, references, "global")["ratio"], 2)
+        for key, value in (
+            ("repeat", 2),
+            ("trace_sha256", "other"),
+            ("admission", 16),
+            ("comparison_identity", "other"),
+        ):
+            self.assertEqual(
+                qwen.paired_ratio({**row, key: value}, references, "global")["status"], "unmatched"
+            )
+        references[(qwen.pair_key(ref), "global")].append({**ref, "run": "duplicate"})
+        self.assertEqual(qwen.paired_ratio(row, references, "global")["status"], "ambiguous")
+
+    def test_qwen_audit_missing_rank_or_independent_page(self):
+        case = {"rid": "test", "fault": "none", "reference_ids": [5, 7]}
+        native = [{"id": "test", "finish": {"type": "length"}}]
+        digest = "a" * 64
+        window = dict(
+            kind="window",
+            cursor=1,
+            retained=1,
+            request_row=2,
+            reference_row=3,
+            actual_slots=[10],
+            reference_slots=[11],
+            actual_ids=[7],
+            reference_ids=[7],
+            corrected=False,
+            logits_sha256=digest,
+            reference_logits_sha256=digest,
+            layers={"0": {"k": [digest, digest], "v": [digest, digest]}},
+        )
+        records = [
+            dict(kind="isolation"),
+            dict(kind="prefill"),
+            window,
+            dict(kind="finish", output_ids=[5, 7], finish_reason={"type": "length"}),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def save(rank):
+                p = root / f"kv-independent-rank-{rank}.jsonl"
+                p.write_bytes(
+                    b"".join(
+                        encoded(dict(rank=rank, rid="test", fault="none", passed=True, **r))
+                        for r in records
+                    )
+                )
+
+            for rank in range(7):
+                save(rank)
+            with self.assertRaises(FileNotFoundError):
+                qwen.validate_audit(root, [case], native, 1)
+            save(7)
+            self.assertEqual(qwen.validate_audit(root, [case], native, 1), {"test": 1})
+            window["reference_slots"] = [10]
+            save(2)
+            with self.assertRaisesRegex(ValueError, "KV reference"):
+                qwen.validate_audit(root, [case], native, 1)
+
+    def test_missing_terminal_and_clamped_budget_and_disjoint_pilot(self):
+        s = dict(id="probe", budget=3, ignore_eos=True)
+        with self.assertRaisesRegex(ValueError, "budget"):
+            check_responses([dict(id="probe", status="ok", ids=[5, 7], finish={"type": "length"})], [s])
+        stats = {"actual_submission_qps": 10, "request_s": 9.9}
+        loads = [{"t": i, "waiting": 0} for i in range(40)]
+        self.assertTrue(qwen.sustainable(stats, loads, 10))
+        self.assertFalse(qwen.sustainable(stats, [{**l, "waiting": l["t"]} for l in loads], 10))
+        self.assertFalse(qwen.sustainable({**stats, "actual_submission_qps": 8}, loads, 10))
+
     def test_four_rank_kv_audit(self):
         with tempfile.TemporaryDirectory(prefix="mixdet-fixture-") as temp:
             root = Path(temp)
             layers = {
                 layer: {
                     phase: {"k": "0" * 64, "v": "1" * 64} for phase in ("before", "verified", "replayed")
-                } for layer in ("0", "31")
+                }
+                for layer in ("0", "31")
             }
             for rank in range(4):
                 rec = {

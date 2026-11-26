@@ -218,6 +218,9 @@ class EngineCPU(unittest.TestCase):
                 self.assertEqual(partial.llm42_verified_tokens, 1 + int(fill))
                 self.assertEqual(ordinary.llm42_num_verification_windows, 0)
                 self.assertEqual(worker.stats["verify_total_reqs"], 3 + int(fill))
+                self.assertEqual(worker.stats["verify_ready_rows"], 3)
+                self.assertEqual(worker.stats["verify_partial_rows"], int(fill))
+                self.assertEqual(worker.stats["verify_full_groups"], 1 + int(fill))
                 self.assertEqual(worker.stats["verify_padding_tokens"], 2 if fill else 0)
                 self.assertEqual(worker.stats["verify_dummy_rows"], 0 if fill else 1)
 
@@ -348,6 +351,88 @@ class EngineCPU(unittest.TestCase):
         for layer in record["layers"].values():
             self.assertNotEqual(layer["before"], layer["verified"])
             self.assertEqual(layer["verified"], layer["replayed"])
+
+    def exercise_independent_probe(self, folder, fault, corrupt=None):
+        from fixtures.engine.audit import AuditTarget
+        from fixtures.engine.cpu import ForwardMode
+
+        prompt, expected = [3, 6], [7, 8, 9, 10, 11, 12, 1]
+        pos = {"none": None, "first": 1, "middle": 2, "last": 3, "false-eos": 2, "true-eos": 6}[fault]
+        rid = "infra42-audit-" + fault
+        plan = Path(folder) / "cases.json"
+        plan.write_text(json.dumps({"cases": [dict(rid=rid, fault=fault, prompt_ids=prompt,
+                                                    reference_ids=expected, position=pos, eos_ids=[1])]}))
+        pool, allocator = ReqPool(context=32), Allocator(128)
+        target = AuditTarget(pool, allocator, corrupt)
+        worker = self.engine.LLM42Worker(target, fixed_requests_per_verify=2, window_size=3,
+                                         req_to_token_pool=pool, token_to_kv_pool_allocator=allocator,
+                                         audit_plan=plan, audit_kv_dir=folder)
+        req = self.request(pool, allocator, [], prompt=prompt)
+        req.rid = rid
+        req.output_ids.clear()
+        req.sampling_params.stop_token_ids = []
+        real_slots = pool.req_to_token[req.req_pool_idx, :len(prompt)].long()
+        prefill = Batch(reqs=[req], forward_mode=ForwardMode.EXTEND, input_ids=torch.tensor(prompt),
+                        req_pool_indices=torch.tensor([req.req_pool_idx]), out_cache_loc=real_slots,
+                        seq_lens=torch.tensor([len(prompt)]), extend_prefix_lens=[0])
+        result = worker.forward_batch_generation(prefill)
+        req.output_ids = result.next_token_ids.tolist()
+        processor = self.output_processor(pool, allocator, worker)
+        for _ in range(24):
+            index = len(prompt) + len(req.output_ids) - 1
+            slot = allocator.alloc(1)
+            pool.req_to_token[req.req_pool_idx, index] = slot.item()
+            req.kv_committed_len += 1
+            req.kv_allocated_len += 1
+            req.decode_batch_idx += 1
+            batch = self.batch([req], pool, allocator)
+            batch.seq_lens += 1
+            batch.seq_lens_cpu = batch.seq_lens.clone()
+            batch.forward_mode, batch.input_ids = ForwardMode.DECODE, batch.output_ids
+            batch.out_cache_loc, batch.req_pool_indices = slot, torch.tensor([req.req_pool_idx])
+            result = worker.forward_batch_generation(batch)
+            batch.output_ids = result.next_token_ids
+            processor.process_batch_result_decode(batch, result)
+            if req.finished():
+                break
+        self.assertTrue(req.finished())
+        self.assertEqual(req.output_ids, expected)
+        self.assertEqual(len(allocator.live), 10)  # two rows of width three plus right-padding pool
+        return [json.loads(line) for line in (Path(folder) / "kv-independent-rank-0.jsonl").read_text().splitlines()]
+
+    def test_independent_probe_rebuilds_on_fresh_slots_through_actual_rollback(self):
+        for fault in ("none", "first", "middle", "last", "false-eos", "true-eos"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as folder:
+                events = self.exercise_independent_probe(folder, fault)
+                self.assertTrue(all(item["passed"] for item in events))
+                self.assertEqual(events[-1]["kind"], "finish")
+                windows = [item for item in events if item["kind"] == "window"]
+                for event in windows:
+                    self.assertNotEqual(event["request_row"], event["reference_row"])
+                    self.assertTrue(set(event["actual_slots"]).isdisjoint(event["reference_slots"]))
+                    self.assertEqual(set(event["layers"]), {"0", "1", "2"})
+                self.assertEqual(sum(item["kind"] == "injection" for item in events), int(fault != "none"))
+                if fault != "none":
+                    release, = [item for item in events if item["kind"] == "release"]
+                    self.assertEqual(release["released_slots"], release["observed_slots"])
+                    self.assertTrue(release["reusable"])
+                    self.assertEqual(release["released_count"], {"first": 2, "middle": 1}.get(fault, 0))
+                    self.assertEqual(any(item["kind"] == "next" for item in events), fault != "true-eos")
+
+    def test_independent_probe_rejects_middle_layer_kv_and_next_logits_corruption(self):
+        for corrupt, kind in (("middle-layer", "window"), ("next-logits", "next")):
+            with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory() as folder:
+                with self.assertRaisesRegex(RuntimeError, "audit failed"):
+                    self.exercise_independent_probe(folder, "first", corrupt)
+                failure = json.loads((Path(folder) / "kv-independent-rank-0.jsonl").read_text().splitlines()[-1])
+                self.assertEqual(failure["kind"], kind)
+                self.assertFalse(failure["passed"])
+                if kind == "window":
+                    self.assertTrue(failure["verified_match"])
+                    self.assertFalse(failure["retained_kv_match"])
+                else:
+                    self.assertEqual(failure["actual_id"], failure["reference_id"])
+                    self.assertNotEqual(failure["logits_sha256"], failure["reference_logits_sha256"])
 
     def output_processor(self, pool, allocator, worker):
         def release(req, tree_cache):

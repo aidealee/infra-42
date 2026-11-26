@@ -21,6 +21,10 @@ import torch
 class ForwardMode(Enum):
     TARGET_LLM42_VERIFY = 1
     DECODE = 2
+    EXTEND = 3
+
+    def is_extend(self):
+        return self is self.EXTEND
 
     def is_decode(self):
         return self is self.DECODE
@@ -116,6 +120,15 @@ class Allocator:
         self.available.update(ids)
         self.live.difference_update(ids)
 
+    def available_size(self):
+        return len(self.available)
+
+    def backup_state(self):
+        return self.available.copy(), self.live.copy()
+
+    def restore_state(self, state):
+        self.available, self.live = state
+
     def free_group_begin(self):
         pass
 
@@ -131,6 +144,17 @@ class ReqPool:
     def __init__(self, rows=12, context=16):
         self.free_slots = list(range(1, rows + 1))
         self.req_to_token = torch.zeros((rows + 1, context), dtype=torch.int32)
+
+    def alloc(self, reqs):
+        if len(reqs) > len(self.free_slots):
+            return None
+        for req in reqs:
+            req.req_pool_idx = self.free_slots.pop(0)
+        return [req.req_pool_idx for req in reqs]
+
+    def free(self, req):
+        self.free_slots.append(req.req_pool_idx)
+        req.req_pool_idx = None
 
     def clear(self):
         self.free_slots = list(range(1, self.req_to_token.shape[0]))

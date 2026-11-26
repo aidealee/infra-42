@@ -32,4 +32,6 @@ SOFTWARE.
 
 ## 模型、数据与容器
 
+八卡配置引用 Qwen 团队的 Qwen3-235B-A22B-Thinking-2507 固定修订。该快照采用 Apache License 2.0。本仓库提供其标识、参数与文件校验值。模型、词表和聊天模板由 Qwen 发布。[固定模型许可证](https://huggingface.co/Qwen/Qwen3-235B-A22B-Thinking-2507/blob/6cbffae6d8e28b986a6b17bd36f42f9fa0f1f0a5/LICENSE)
+
 公开仓库包含模型标识、配置、下载摘要和运行脚本。模型权重、tokenizer、聊天模板、ShareGPT 原文和容器镜像由各来源分发，适用各自的许可和访问条款。Meta Llama 使用其社区许可，K2 模型卡标注 Apache-2.0 并附使用条款，ShareGPT 数据卡给出其分发说明。NVIDIA、Microsoft、Meta 等名称用于标识技术和模型。[Llama 来源](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct) · [K2 来源](https://huggingface.co/IFM/K2-Think-V2) · [ShareGPT 数据卡](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered) · [官方容器入口](https://github.com/microsoft/llm-42/blob/143cb7075d96b756edc3ef44e6f752cb4fcc90e2/run_container.sh)

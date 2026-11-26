@@ -1,5 +1,5 @@
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
-index 2405c8c7559d8b483f7fe5848467eb00fdf405fc..f4e4d9582303cb403548681b69ec0732f6c44379 100644
+index 2405c8c..f4e4d95 100644
 --- a/python/sglang/srt/entrypoints/http_server.py
 +++ b/python/sglang/srt/entrypoints/http_server.py
 @@ -11,6 +11,7 @@
@@ -25,7 +25,7 @@ index 2405c8c7559d8b483f7fe5848467eb00fdf405fc..f4e4d9582303cb403548681b69ec0732
  
          async def stream_results() -> AsyncIterator[bytes]:
 diff --git a/python/sglang/srt/layers/attention/flashattention_backend.py b/python/sglang/srt/layers/attention/flashattention_backend.py
-index 9ad7db0e84920daac4e44a41d164e6196cf2301c..e89b36531734ebb7aaa46ff731705eca03fd2d8f 100644
+index 9ad7db0..e72e163 100644
 --- a/python/sglang/srt/layers/attention/flashattention_backend.py
 +++ b/python/sglang/srt/layers/attention/flashattention_backend.py
 @@ -1,3 +1,4 @@
@@ -33,11 +33,13 @@ index 9ad7db0e84920daac4e44a41d164e6196cf2301c..e89b36531734ebb7aaa46ff731705eca
  from __future__ import annotations
  
  from dataclasses import dataclass
-@@ -629,6 +630,13 @@ class FlashAttentionBackend(AttentionBackend):
+@@ -629,6 +630,15 @@ class FlashAttentionBackend(AttentionBackend):
              metadata.page_table = forward_batch.req_to_token_pool.req_to_token[
                  forward_batch.req_pool_indices, : metadata.max_seq_len_k
              ]
-+            if forward_batch.forward_mode.is_target_llm42_verify():
++            if hasattr(forward_batch, "llm42_reference_page_table"):
++                metadata.page_table = forward_batch.llm42_reference_page_table
++            elif forward_batch.forward_mode.is_target_llm42_verify():
 +                from sglang.srt.llm42.service_contract import verification_page_table
 +                writes = forward_batch.out_cache_loc.view(len(forward_batch.extend_seq_lens_cpu), -1)
 +                metadata.page_table = verification_page_table(
@@ -48,7 +50,7 @@ index 9ad7db0e84920daac4e44a41d164e6196cf2301c..e89b36531734ebb7aaa46ff731705eca
              if any(
                  forward_batch.extend_prefix_lens_cpu
 diff --git a/python/sglang/srt/llm42/__init__.py b/python/sglang/srt/llm42/__init__.py
-index b4b7b11cf90075fc71c579d53e4dd405b591b678..7f7635a6619fe3480e940e8fc6e22443c92c1544 100755
+index b4b7b11..7f7635a 100755
 --- a/python/sglang/srt/llm42/__init__.py
 +++ b/python/sglang/srt/llm42/__init__.py
 @@ -1,6 +1,7 @@
@@ -76,9 +78,293 @@ index b4b7b11cf90075fc71c579d53e4dd405b591b678..7f7635a6619fe3480e940e8fc6e22443
  
  __all__ = [
      "LLM42Info",
+diff --git a/python/sglang/srt/llm42/independent_audit.py b/python/sglang/srt/llm42/independent_audit.py
+new file mode 100644
+index 0000000..53d71fd
+--- /dev/null
++++ b/python/sglang/srt/llm42/independent_audit.py
+@@ -0,0 +1,278 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Diagnostic-only, serial TP probe. The oracle owns a request row and physical KV."""
++
++import copy
++import hashlib
++import json
++from pathlib import Path
++
++import torch
++
++
++def digest(tensor):
++    data = tensor.detach().contiguous().cpu().view(torch.uint8).numpy()
++    return hashlib.sha256(data.tobytes()).hexdigest()
++
++
++def load_cases(path, width):
++    items = json.loads(Path(path).read_text(encoding="utf-8"))["cases"]
++    cases = {}
++    for case in items:
++        rid, fault, pos = case["rid"], case["fault"], case["position"]
++        prompt, clean, eos = case["prompt_ids"], case["reference_ids"], case["eos_ids"]
++        if (not rid.startswith("infra42-audit-") or rid in cases or not prompt
++                or len(prompt) > 384 or not 2 <= len(clean) <= 384
++                or fault not in {"none", "first", "middle", "last", "false-eos", "true-eos"}
++                or not eos or any(type(i) is not int or i < 0 for i in [*prompt, *clean, *eos])):
++            raise ValueError(f"Invalid or unbounded independent audit case: {rid}")
++        required = {"first": 1, "middle": 1 + width // 2, "last": width}
++        if fault != "none" and (type(pos) is not int or not 1 <= pos < len(clean)
++                                or pos != required.get(fault, pos)
++                                or ((clean[pos] in eos) != (fault == "true-eos"))
++                                or (fault == "true-eos" and pos != len(clean) - 1)):
++            raise ValueError(f"Invalid injected position or reference EOS: {rid}")
++        cases[rid] = case
++    if not 1 <= len(cases) <= 16:
++        raise ValueError("Expected 1 to 16 diagnostic cases")
++    return cases
++
++
++class IndependentAudit:
++    def __init__(self, directory, plan, worker, width, group):
++        self.cases = load_cases(plan, width)
++        self.worker, self.width, self.group = worker, width, group
++        self.rank = worker.tp_rank
++        self.path = Path(directory) / f"kv-independent-rank-{self.rank}.jsonl"
++        self.path.parent.mkdir(parents=True, exist_ok=True)
++        self.path.touch(exist_ok=False)
++        self.case = None
++
++    def event(self, kind, passed, **fields):
++        record = dict(rank=self.rank, rid=self.case["rid"], kind=kind,
++                      fault=self.case["fault"], passed=bool(passed), **fields)
++        with self.path.open("a", encoding="utf-8") as f:
++            f.write(json.dumps(record, separators=(",", ":")) + "\n")
++        if not passed:
++            raise RuntimeError(f"Independent DVR {kind} audit failed for {record['rid']}, rank {self.rank}")
++
++    @staticmethod
++    def protect(result):
++        # The second forward can reuse a CUDA graph output buffer.
++        result.next_token_ids = result.next_token_ids.clone()
++        result.logits_output = copy.copy(result.logits_output)
++        result.logits_output.next_token_logits = result.logits_output.next_token_logits.clone()
++
++    def shadow_batch(self, batch, ids, lens, writes):
++        result = copy.copy(batch)
++        result.input_ids = batch.input_ids.new_tensor(ids)
++        result.req_pool_indices = batch.req_pool_indices.new_full((len(lens),), self.shadow.req_pool_idx)
++        result.seq_lens = batch.seq_lens.new_tensor(lens)
++        result.seq_lens_cpu = result.seq_lens.cpu()
++        result.seq_lens_sum = sum(lens)
++        result.orig_seq_lens = result.seq_lens.clone()
++        result.out_cache_loc = writes.to(batch.out_cache_loc.dtype)
++        result.reqs = [self.shadow] * len(lens)
++        return result
++
++    def observe(self, batch, result):
++        probes = [r for r in batch.reqs if r.rid in self.cases]
++        if not probes:
++            if self.case is not None:
++                self.event("isolation", False, detail="Foreign request during active diagnostic")
++            return
++        req = probes[0]
++        if len(batch.reqs) != 1 or not req.is_deterministic:
++            raise RuntimeError("Independent diagnostic requires a single strict request")
++        if batch.forward_mode.is_extend():
++            self.start(req, batch, result)
++            return
++        if not batch.forward_mode.is_decode() or self.case is None or req.rid != self.case["rid"]:
++            raise RuntimeError("Independent diagnostic decode without its isolated prefill")
++        clean, pos = self.case["reference_ids"], len(req.output_ids)
++        if self.check_next:
++            self.protect(result)
++            length = len(self.case["prompt_ids"]) + self.cursor
++            ref = self.shadow_batch(batch, [clean[self.cursor - 1]], [length],
++                                    self.history[length - 1:length])
++            oracle = self.worker.forward_batch_generation(ref)
++            actual, reference = int(result.next_token_ids.item()), int(oracle.next_token_ids.item())
++            logit = digest(result.logits_output.next_token_logits)
++            expected = digest(oracle.logits_output.next_token_logits)
++            self.event("next", pos == self.cursor and int(batch.input_ids.item()) == clean[pos - 1]
++                       and int(batch.seq_lens.item()) == length and actual == reference and logit == expected,
++                       cursor=self.cursor, next_input=int(batch.input_ids.item()), expected_input=clean[pos - 1],
++                       actual_id=actual, reference_id=reference, logits_sha256=logit, reference_logits_sha256=expected)
++            self.check_next = False
++        if not self.injected and pos == self.case["position"] and self.case["fault"] != "none":
++            eos = self.case["eos_ids"]
++            raw = int(result.next_token_ids.item())
++            if self.case["fault"] == "false-eos":
++                bad = eos[0]
++            else:
++                bad = next(i for i in range(req.vocab_size) if i not in eos and i not in (raw, clean[pos]))
++            self.event("injection", raw != bad and clean[pos] != bad, position=pos,
++                       sampled_id=raw, injected_id=bad, reference_id=clean[pos])
++            result.next_token_ids = result.next_token_ids.new_tensor([bad])
++            self.injected = True
++
++    def start(self, req, batch, result):
++        if self.case is not None:
++            raise RuntimeError("A second diagnostic prefill arrived before the previous request finished")
++        self.case = self.cases[req.rid]
++        prompt, clean = self.case["prompt_ids"], self.case["reference_ids"]
++        self.cursor, self.injected, self.check_next = 1, False, False
++        self.observed_frees, self.release = [], None
++        self.event("isolation", prompt == req.origin_input_ids == batch.input_ids.tolist()
++                   and batch.extend_prefix_lens == [0] and len(batch.out_cache_loc) == len(prompt),
++                   prompt_tokens=len(prompt))
++        runner = self.worker.model_runner
++        self.rows, self.allocator = runner.req_to_token_pool, runner.token_to_kv_pool_allocator
++        self.shadow = copy.copy(req)
++        self.shadow.rid, self.shadow.req_pool_idx = req.rid + "-reference", None
++        self.shadow.origin_input_ids, self.shadow.output_ids = list(prompt), []
++        row = self.rows.alloc([self.shadow])
++        if row is None:
++            raise RuntimeError("No free independent audit request row")
++        history_size = len(prompt) + len(clean) + self.width
++        self.storage = self.allocator.alloc(history_size + self.group * self.width)
++        if self.storage is None:
++            self.rows.free(self.shadow)
++            raise RuntimeError("No free independent audit KV slots")
++        self.history, self.scratch = self.storage.split([history_size, self.group * self.width])
++        table = self.rows.req_to_token
++        table[self.shadow.req_pool_idx, :history_size] = self.history.to(table.dtype)
++        self.protect(result)
++        reference = self.shadow_batch(batch, prompt, [len(prompt)], self.history[:len(prompt)])
++        reference.extend_prefix_lens, reference.extend_seq_lens = [0], [len(prompt)]
++        reference.extend_num_tokens = len(prompt)
++        oracle = self.worker.forward_batch_generation(reference)
++        actual_slots = batch.out_cache_loc.tolist()
++        self.committed_slots = actual_slots
++        self.event("prefill", self.shadow.req_pool_idx != req.req_pool_idx
++                   and set(actual_slots).isdisjoint(self.storage.tolist())
++                   and int(result.next_token_ids.item()) == int(oracle.next_token_ids.item()) == clean[0],
++                   request_row=req.req_pool_idx, reference_row=self.shadow.req_pool_idx,
++                   actual_slots=actual_slots, reference_slots=self.history[:len(prompt)].tolist(),
++                   actual_id=int(result.next_token_ids.item()), reference_id=int(oracle.next_token_ids.item()))
++
++    def window(self, reqs, batch, inputs, result):
++        if self.case is None:
++            return None
++        if len(reqs) != 1 or reqs[0].rid != self.case["rid"] or len(batch.reqs) != 1:
++            self.event("isolation", False, detail="Verifier did not isolate the audit request")
++        req = reqs[0]
++        clean = self.case["reference_ids"]
++        prompt = len(self.case["prompt_ids"])
++        c, w, g = self.cursor, self.width, self.group
++        draft = req.output_ids[c:c + w]
++        n = len(draft)
++        if n == 0 or not c < len(clean):
++            self.event("cursor", False, cursor=c, pending=n)
++        j = next((i for i, token in enumerate(draft) if c + i >= len(clean) or token != clean[c+i]), n)
++        corrected, keep = j != n, min(j + 1, n)
++        if c + keep > len(clean):
++            self.event("cursor", False, cursor=c, retained=keep)
++        anchor = prompt + c - 1
++        real_inputs = clean[c - 1:c + n - 1]
++        tokens = real_inputs + [32] * (g * w - len(real_inputs))
++        writes = self.scratch.clone()
++        writes[:n] = self.history[anchor:anchor+n]
++        prefixes = [anchor] + [0] * (g-1)
++        ref = self.shadow_batch(inputs, tokens, [prefix+w for prefix in prefixes], writes)
++        ref.extend_prefix_lens, ref.extend_seq_lens, ref.extend_num_tokens = prefixes, [w]*g, g*w
++        table = self.rows.req_to_token.new_zeros((g, anchor + w))
++        table[0, :anchor] = self.history[:anchor].to(table.dtype)
++        for i, prefix in enumerate(prefixes):
++            table[i, prefix:prefix+w] = writes[i*w:(i+1)*w].to(table.dtype)
++        ref.llm42_reference_page_table = table
++        # All subsequent model calls use independent storage and page tables.
++        result.next_token_ids = result.next_token_ids.clone()
++        real_logit = digest(result.logits_output.next_token_logits[keep-1])
++        oracle = self.worker.forward_batch_generation(ref)
++        real_row = self.rows.req_to_token[req.req_pool_idx]
++        before = real_row[:prompt + len(req.output_ids) - 1].tolist()
++        ref_slots, dut_slots = self.history[:anchor+keep], real_row[:anchor+keep].long()
++        kv = self.worker.model_runner.token_to_kv_pool
++        layers = {}
++        for layer in range(kv.start_layer, kv.start_layer + kv.layer_num):
++            data = {}
++            for name, buffer in zip(("k", "v"), kv.get_kv_buffer(layer)):
++                data[name] = [digest(buffer.index_select(0, dut_slots)), digest(buffer.index_select(0, ref_slots))]
++            layers[str(layer)] = data
++        predicted = result.next_token_ids[:keep].tolist()
++        oracle_ids = oracle.next_token_ids[:keep].tolist()
++        actual_writes = inputs.out_cache_loc[:n].tolist()
++        allocated = inputs.out_cache_loc.tolist()
++        other = allocated[n:]
++        rows_ok = inputs.req_pool_indices[0].item() == req.req_pool_idx != self.shadow.req_pool_idx
++        prefix_slots_match = before[:anchor] == self.committed_slots
++        slots_ok = (prefix_slots_match and actual_writes == before[anchor:anchor+n] and len(set(before)) == len(before)
++                    and set(before).isdisjoint(other) and len(set(allocated)) == g*w
++                    and set(before + allocated).isdisjoint(self.storage.tolist()))
++        kv_ok = bool(layers) and all(pair[0] == pair[1] for data in layers.values() for pair in data.values())
++        oracle_logit = digest(oracle.logits_output.next_token_logits[keep-1])
++        return dict(cursor=c, retained=keep, corrected=corrected, pending=n,
++                    actual_slots=before[:anchor+keep], reference_slots=ref_slots.tolist(),
++                    released_slots=before[anchor+keep:] if corrected else [],
++                    request_row=req.req_pool_idx, reference_row=self.shadow.req_pool_idx,
++                    rows_disjoint=rows_ok, slots_match=slots_ok, prefix_slots_match=prefix_slots_match, layers=layers, retained_kv_match=kv_ok,
++                    actual_ids=predicted, reference_ids=oracle_ids, logits_sha256=real_logit,
++                    reference_logits_sha256=oracle_logit,
++                    verified_match=predicted == oracle_ids == clean[c:c+keep] and real_logit == oracle_logit)
++
++    def committed(self, event, req, batch, decision):
++        if event is None:
++            return
++        keep, corrected = event["retained"], event["corrected"]
++        self.cursor += keep
++        self.committed_slots = event["actual_slots"]
++        clean = self.case["reference_ids"]
++        seq_len = len(self.case["prompt_ids"]) + len(req.output_ids) - 1
++        next_input = int(batch.output_ids[0].item())
++        passed = (event["rows_disjoint"] and event["slots_match"] and event["retained_kv_match"]
++                  and event["verified_match"] and decision.verified == keep and decision.corrected == corrected
++                  and decision.released == len(event["released_slots"]) and req.llm42_verified_tokens == self.cursor
++                  and req.output_ids[:self.cursor] == clean[:self.cursor] and int(batch.seq_lens[0]) == seq_len
++                  and next_input == req.output_ids[-1] and (not corrected or len(req.output_ids) == self.cursor))
++        self.event("window", passed, **event, next_input=next_input, seq_len=seq_len, injected=self.injected)
++        if corrected:
++            self.release = event
++            self.check_next = True
++
++    def freed(self, req, slots):
++        if self.case is not None and req.rid == self.case["rid"]:
++            self.observed_frees.extend(slots.tolist())
++
++    def after_release(self, batch, fixed_pool):
++        if self.case is None:
++            return
++        req = batch.reqs[0]
++        if self.release is not None:
++            event = self.release
++            slots = event["released_slots"]
++            saved = self.allocator.backup_state()
++            try:
++                # Exercise the real allocation path after the scheduler's free group closed.
++                reusable = self.allocator.alloc(self.allocator.available_size()).tolist()
++            finally:
++                self.allocator.restore_state(saved)
++            free_set = set(reusable)
++            live = self.storage.tolist() + fixed_pool.dummy_cache_locs.tolist()
++            if fixed_pool.padding_cache_pool is not None:
++                live += fixed_pool.padding_cache_pool.tolist()
++            if not req.finished():
++                live += event["actual_slots"]
++            self.event("release", self.observed_frees == slots and len(set(slots)) == len(slots)
++                       and set(slots) <= free_set and len(free_set) == len(reusable)
++                       and free_set.isdisjoint(live), released_count=len(slots),
++                       released_slots=slots, observed_slots=self.observed_frees,
++                       reusable=set(slots) <= free_set, live_alias=not free_set.isdisjoint(live))
++            self.observed_frees, self.release = [], None
++        if req.finished():
++            clean = self.case["reference_ids"]
++            self.event("finish", req.output_ids == clean and self.cursor == len(clean)
++                       and self.injected == (self.case["fault"] != "none"),
++                       output_ids=req.output_ids, injected=self.injected, finish_reason=req.finished_reason.to_json())
++            self.rows.free(self.shadow)
++            self.allocator.free(self.storage)
++            self.case = None
 diff --git a/python/sglang/srt/llm42/kv_audit.py b/python/sglang/srt/llm42/kv_audit.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..956ae19224030e2d5d4c18e44c904c16b3d39c42
+index 0000000..956ae19
 --- /dev/null
 +++ b/python/sglang/srt/llm42/kv_audit.py
 @@ -0,0 +1,96 @@
@@ -179,7 +465,7 @@ index 0000000000000000000000000000000000000000..956ae19224030e2d5d4c18e44c904c16
 +        with self.path.open("a", encoding="utf-8") as handle:
 +            handle.write(json.dumps(record, sort_keys=True) + "\n")
 diff --git a/python/sglang/srt/llm42/llm42_info.py b/python/sglang/srt/llm42/llm42_info.py
-index 1dd6a9132df7fa57ff63163bcbbcdbec7effda35..f5796c8eb84255795d9d6ae840c9ecf8d4aa228f 100755
+index 1dd6a91..f5796c8 100755
 --- a/python/sglang/srt/llm42/llm42_info.py
 +++ b/python/sglang/srt/llm42/llm42_info.py
 @@ -1,6 +1,7 @@
@@ -577,7 +863,7 @@ index 1dd6a9132df7fa57ff63163bcbbcdbec7effda35..f5796c8eb84255795d9d6ae840c9ecf8
 +            offset += self.padded_lens[i]
 +        return results
 diff --git a/python/sglang/srt/llm42/llm42_worker.py b/python/sglang/srt/llm42/llm42_worker.py
-index 1dcd300ea41cbb87627a2dc5abef3e8e2c9d83b5..e1588ee287c4c427d67fb7129f663cd6730d42ce 100755
+index 1dcd300..2ad405f 100755
 --- a/python/sglang/srt/llm42/llm42_worker.py
 +++ b/python/sglang/srt/llm42/llm42_worker.py
 @@ -1,6 +1,7 @@
@@ -666,34 +952,43 @@ index 1dcd300ea41cbb87627a2dc5abef3e8e2c9d83b5..e1588ee287c4c427d67fb7129f663cd6
          else:
              self.padding_cache_pool = None
              self._padding_cache_pool_allocated = None
-@@ -295,6 +294,9 @@ class LLM42Worker:
+@@ -295,6 +294,10 @@ class LLM42Worker:
          req_to_token_pool = None,
          token_to_kv_pool_allocator = None,
          window_size: int = 32,
 +        group_policy: str = "upstream-fill",
 +        profile_verification: bool = False,
 +        audit_kv_dir: Optional[str] = None,
++        audit_plan: Optional[str] = None,
      ):
          """
          Initialize the deterministic verification worker.
-@@ -323,6 +325,12 @@ class LLM42Worker:
+@@ -323,6 +326,17 @@ class LLM42Worker:
          self.fixed_requests_per_verify = fixed_requests_per_verify
          self.metrics_collector = metrics_collector
          self.skip_mismatch = skip_mismatch
 +        self.group_policy = group_policy
 +        self.profile_verification = profile_verification
 +        self.kv_audit = None
-+        if audit_kv_dir:
++        self.independent_audit = None
++        if audit_plan:
++            from sglang.srt.llm42.independent_audit import IndependentAudit
++            self.independent_audit = IndependentAudit(audit_kv_dir, audit_plan, target_worker,
++                                                     window_size, fixed_requests_per_verify)
++        elif audit_kv_dir:
 +            from sglang.srt.llm42.kv_audit import KVAudit
 +            self.kv_audit = KVAudit(audit_kv_dir, target_worker)
          
          # Initialize fixed-size verification pool if allocators are provided
          # (they may be None here, in which case init_fixed_pool() will be called later)
-@@ -335,7 +343,11 @@ class LLM42Worker:
+@@ -335,7 +349,14 @@ class LLM42Worker:
              "verify_forward_passes": 0,
              "verify_total_reqs": 0,
              "verify_total_tokens": 0,
 +            "verify_dummy_rows": 0,
++            "verify_full_groups": 0,
++            "verify_ready_rows": 0,
++            "verify_partial_rows": 0,
 +            "verify_padding_tokens": 0,
          }
 +        if profile_verification:
@@ -701,7 +996,7 @@ index 1dcd300ea41cbb87627a2dc5abef3e8e2c9d83b5..e1588ee287c4c427d67fb7129f663cd6
          if req_to_token_pool is not None and token_to_kv_pool_allocator is not None:
              self._init_fixed_pool(
                  req_to_token_pool, 
-@@ -355,24 +367,11 @@ class LLM42Worker:
+@@ -355,24 +376,11 @@ class LLM42Worker:
          Can be called during __init__ or later via init_fixed_pool() if
          allocators weren't available at construction time.
          """
@@ -731,17 +1026,22 @@ index 1dcd300ea41cbb87627a2dc5abef3e8e2c9d83b5..e1588ee287c4c427d67fb7129f663cd6
      def init_fixed_pool(
          self,
          req_to_token_pool,
-@@ -414,7 +413,8 @@ class LLM42Worker:
+@@ -414,8 +422,12 @@ class LLM42Worker:
              GenerationBatchResult object
          """
  
 -        self.stats["decode_steps"] += 1
+-        return self.target_worker.forward_batch_generation(model_worker_batch, **kwargs)
 +        if model_worker_batch.forward_mode.is_decode():
 +            self.stats["decode_steps"] += 1
-         return self.target_worker.forward_batch_generation(model_worker_batch, **kwargs)
++        result = self.target_worker.forward_batch_generation(model_worker_batch, **kwargs)
++        if self.independent_audit:
++            self.independent_audit.observe(model_worker_batch, result)
++        return result
  
      def check_and_verify_deterministic_requests(
-@@ -440,306 +440,70 @@ class LLM42Worker:
+         self, 
+@@ -440,306 +452,79 @@ class LLM42Worker:
              List of (req, tokens_rolled_back) tuples for requests that had rollback.
              The caller should use this to free KV cache slots.
          """
@@ -1083,6 +1383,11 @@ index 1dcd300ea41cbb87627a2dc5abef3e8e2c9d83b5..e1588ee287c4c427d67fb7129f663cd6
 +            self.stats["verify_elapsed_ms"] += start.elapsed_time(end)
 +        real_tokens = sum(info.output_lens)
 +        self.stats["verify_forward_passes"] += 1
++        ready_rows = sum(n == width or req.finished_reason is not None
++                         for req, n in zip(reqs, info.output_lens))
++        self.stats["verify_ready_rows"] += ready_rows
++        self.stats["verify_partial_rows"] += len(reqs) - ready_rows
++        self.stats["verify_full_groups"] += int(dummy_count == 0)
 +        self.stats["verify_total_reqs"] += len(reqs)
 +        self.stats["verify_total_tokens"] += real_tokens
 +        self.stats["verify_dummy_rows"] += dummy_count
@@ -1090,6 +1395,8 @@ index 1dcd300ea41cbb87627a2dc5abef3e8e2c9d83b5..e1588ee287c4c427d67fb7129f663cd6
 +
 +        if self.kv_audit:
 +            self.kv_audit.replay(audit, inputs, result.next_token_ids, width)
++        if self.independent_audit:
++            witness = self.independent_audit.window(reqs, batch, inputs, result)
 +        decisions = info.verify_and_compare(reqs, result.next_token_ids, self.skip_mismatch)
 +        corrections = []
 +        for req, decision in zip(reqs, decisions):
@@ -1106,13 +1413,15 @@ index 1dcd300ea41cbb87627a2dc5abef3e8e2c9d83b5..e1588ee287c4c427d67fb7129f663cd6
 +            self._update_batch_state(batch, {req for req, _ in corrections})
 +        if self.kv_audit:
 +            self.kv_audit.finish(audit, reqs, batch, decisions)
++        if self.independent_audit:
++            self.independent_audit.committed(witness, reqs[0], batch, decisions[0])
 +        return corrections
  
      def _update_batch_state(self, batch: Union[ScheduleBatch, ModelWorkerBatch],
                             rolled_back_reqs: set = None):
 diff --git a/python/sglang/srt/llm42/service_contract.py b/python/sglang/srt/llm42/service_contract.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..216145f5af84a7d09f35887233be4d977cabc144
+index 0000000..216145f
 --- /dev/null
 +++ b/python/sglang/srt/llm42/service_contract.py
 @@ -0,0 +1,138 @@
@@ -1255,7 +1564,7 @@ index 0000000000000000000000000000000000000000..216145f5af84a7d09f35887233be4d97
 +        latest["output_ids"] = [token for part in pending for token in part["output_ids"]]
 +    return latest
 diff --git a/python/sglang/srt/managers/detokenizer_manager.py b/python/sglang/srt/managers/detokenizer_manager.py
-index 08cb17d36018401561e48512e9f12824103c5002..7b10e07fe04220a1e4f0e6f2cb0329421e502c62 100644
+index 08cb17d..7b10e07 100644
 --- a/python/sglang/srt/managers/detokenizer_manager.py
 +++ b/python/sglang/srt/managers/detokenizer_manager.py
 @@ -11,6 +11,7 @@
@@ -1277,7 +1586,7 @@ index 08cb17d36018401561e48512e9f12824103c5002..7b10e07fe04220a1e4f0e6f2cb032942
              llm42_tokens_rolled_back=recv_obj.llm42_tokens_rolled_back,
              llm42_num_verification_windows=recv_obj.llm42_num_verification_windows,
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
-index e0560f6c8e012f4c043a87483296368357bd2848..bba42d22352ab683d06fbef24eb3fd6f2f90781d 100644
+index e0560f6..bba42d2 100644
 --- a/python/sglang/srt/managers/io_struct.py
 +++ b/python/sglang/srt/managers/io_struct.py
 @@ -11,6 +11,7 @@
@@ -1299,7 +1608,7 @@ index e0560f6c8e012f4c043a87483296368357bd2848..bba42d22352ab683d06fbef24eb3fd6f
      llm42_tokens_rolled_back: List[int]
      llm42_num_verification_windows: List[int]
 diff --git a/python/sglang/srt/managers/multi_tokenizer_mixin.py b/python/sglang/srt/managers/multi_tokenizer_mixin.py
-index 38eab8ace7a002a6b28d8a52171ab37d08356279..3a0eb2655b13f3c35354bdc2fb530cf2da348ed4 100644
+index 38eab8a..3a0eb26 100644
 --- a/python/sglang/srt/managers/multi_tokenizer_mixin.py
 +++ b/python/sglang/srt/managers/multi_tokenizer_mixin.py
 @@ -1,3 +1,4 @@
@@ -1328,7 +1637,7 @@ index 38eab8ace7a002a6b28d8a52171ab37d08356279..3a0eb2655b13f3c35354bdc2fb530cf2
                  output, "llm42_num_rollbacks", i
              ),
 diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
-index 70159f0145bccbdb8f5f30a479616eb3eb71db6d..4c66d838857f1e8b1077a9af89133a909571ca9d 100644
+index 70159f0..4c66d83 100644
 --- a/python/sglang/srt/managers/schedule_batch.py
 +++ b/python/sglang/srt/managers/schedule_batch.py
 @@ -1,3 +1,4 @@
@@ -1365,7 +1674,7 @@ index 70159f0145bccbdb8f5f30a479616eb3eb71db6d..4c66d838857f1e8b1077a9af89133a90
          self.filter_batch(keep_indices=sorted_indices)
  
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 936c12dd0eb6497d414e544e5890251c9e022b48..99d046e94aa1228bf1b6b88fe0e1fda4bbc2a50c 100644
+index 936c12d..e033147 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
 @@ -11,6 +11,7 @@
@@ -1404,17 +1713,18 @@ index 936c12dd0eb6497d414e544e5890251c9e022b48..99d046e94aa1228bf1b6b88fe0e1fda4
  
          # Init running status
          self.init_running_status()
-@@ -622,6 +605,9 @@ class Scheduler(
+@@ -622,6 +605,10 @@ class Scheduler(
                  fixed_requests_per_verify=self.server_args.llm42_verify_batch_size,
                  metrics_collector=getattr(self, 'metrics_collector', None),
                  skip_mismatch=self.server_args.llm42_skip_mismatch,
 +                group_policy=self.server_args.llm42_group_policy,
 +                profile_verification=self.server_args.llm42_profile_verification,
 +                audit_kv_dir=self.server_args.llm42_audit_kv_dir,
++                audit_plan=self.server_args.llm42_audit_plan,
              )
              logger.info(
                  f"Deterministic verification worker enabled with llm42_window_size={self.server_args.llm42_window_size}, "
-@@ -1736,6 +1722,12 @@ class Scheduler(
+@@ -1736,6 +1723,12 @@ class Scheduler(
                  )
  
      def _add_request_to_queue(self, req: Req, is_retracted: bool = False):
@@ -1427,7 +1737,7 @@ index 936c12dd0eb6497d414e544e5890251c9e022b48..99d046e94aa1228bf1b6b88fe0e1fda4
          if self.disaggregation_mode == DisaggregationMode.NULL:
              if not self._set_or_validate_priority(req):
                  return
-@@ -2347,6 +2339,9 @@ class Scheduler(
+@@ -2347,6 +2340,9 @@ class Scheduler(
          if batch.batch_size() < initial_bs:
              batch.batch_is_full = False
  
@@ -1437,7 +1747,7 @@ index 936c12dd0eb6497d414e544e5890251c9e022b48..99d046e94aa1228bf1b6b88fe0e1fda4
          # Update batch tensors
          batch.prepare_for_decode()
          return batch
-@@ -2705,6 +2700,17 @@ class Scheduler(
+@@ -2705,6 +2701,17 @@ class Scheduler(
              )
          return no_request
  
@@ -1455,7 +1765,7 @@ index 936c12dd0eb6497d414e544e5890251c9e022b48..99d046e94aa1228bf1b6b88fe0e1fda4
      def flush_cache(self):
          """Flush the memory pool and cache."""
          if self._is_no_request():
-@@ -2713,6 +2719,11 @@ class Scheduler(
+@@ -2713,6 +2720,11 @@ class Scheduler(
              self.tree_cache.reset()
              self.req_to_token_pool.clear()
              self.token_to_kv_pool_allocator.clear()
@@ -1468,7 +1778,7 @@ index 936c12dd0eb6497d414e544e5890251c9e022b48..99d046e94aa1228bf1b6b88fe0e1fda4
              self.reset_metrics()
  
 diff --git a/python/sglang/srt/managers/scheduler_output_processor_mixin.py b/python/sglang/srt/managers/scheduler_output_processor_mixin.py
-index 2ca1d77032e7fb7edce6cf23af3484df23c5de7d..ad1a7c3fe46308bb01f061d16a3134f0f67f635d 100644
+index 2ca1d77..8dcbf42 100644
 --- a/python/sglang/srt/managers/scheduler_output_processor_mixin.py
 +++ b/python/sglang/srt/managers/scheduler_output_processor_mixin.py
 @@ -1,3 +1,4 @@
@@ -1513,7 +1823,25 @@ index 2ca1d77032e7fb7edce6cf23af3484df23c5de7d..ad1a7c3fe46308bb01f061d16a3134f0
                  # The corrected token occupies the last position in output_ids;
                  # free KV slots for the discarded positions after it.
                  start_free_pos = len(req.origin_input_ids) + max(len(req.output_ids) - 1, 0)
-@@ -1001,6 +1011,9 @@ class SchedulerOutputProcessorMixin:
+@@ -581,6 +591,8 @@ class SchedulerOutputProcessorMixin:
+                     kv_indices_to_free = kv_indices_to_free_raw[valid_mask]
+                     if kv_indices_to_free.numel() > 0:
+                         self.token_to_kv_pool_allocator.free(kv_indices_to_free)
++                        if self.model_worker.independent_audit:
++                            self.model_worker.independent_audit.freed(req, kv_indices_to_free)
+                     # NOTE: Do NOT zero out freed req_to_token entries.
+                     # The old fork leaves stale entries as-is: they are beyond
+                     # seq_lens (invisible to attention), overwritten by future
+@@ -618,6 +630,8 @@ class SchedulerOutputProcessorMixin:
+ 
+         self.stream_output(batch.reqs, batch.return_logprob)
+         self.token_to_kv_pool_allocator.free_group_end()
++        if self.server_args.enable_llm42 and self.model_worker.independent_audit:
++            self.model_worker.independent_audit.after_release(batch, self.model_worker.fixed_pool)
+ 
+         self.forward_ct_decode = (self.forward_ct_decode + 1) % (1 << 30)
+         if self.current_scheduler_metrics_enabled:
+@@ -1001,6 +1015,9 @@ class SchedulerOutputProcessorMixin:
          spec_verify_ct = []
          spec_accepted_tokens = []
          spec_acceptance_histogram = []
@@ -1523,7 +1851,7 @@ index 2ca1d77032e7fb7edce6cf23af3484df23c5de7d..ad1a7c3fe46308bb01f061d16a3134f0
          llm42_num_rollbacks = []
          llm42_tokens_rolled_back = []
          llm42_num_verification_windows = []
-@@ -1171,6 +1184,9 @@ class SchedulerOutputProcessorMixin:
+@@ -1171,6 +1188,9 @@ class SchedulerOutputProcessorMixin:
                      spec_accepted_tokens.append(req.spec_accepted_tokens)
                      spec_acceptance_histogram.append(req.spec_acceptance_histogram)
  
@@ -1533,7 +1861,7 @@ index 2ca1d77032e7fb7edce6cf23af3484df23c5de7d..ad1a7c3fe46308bb01f061d16a3134f0
                  llm42_num_rollbacks.append(req.llm42_num_rollbacks)
                  llm42_tokens_rolled_back.append(req.llm42_tokens_rolled_back)
                  llm42_num_verification_windows.append(req.llm42_num_verification_windows)
-@@ -1276,6 +1292,9 @@ class SchedulerOutputProcessorMixin:
+@@ -1276,6 +1296,9 @@ class SchedulerOutputProcessorMixin:
                      spec_verify_ct=spec_verify_ct,
                      spec_accepted_tokens=spec_accepted_tokens,
                      spec_acceptance_histogram=spec_acceptance_histogram,
@@ -1543,8 +1871,27 @@ index 2ca1d77032e7fb7edce6cf23af3484df23c5de7d..ad1a7c3fe46308bb01f061d16a3134f0
                      llm42_num_rollbacks=llm42_num_rollbacks,
                      llm42_tokens_rolled_back=llm42_tokens_rolled_back,
                      llm42_num_verification_windows=llm42_num_verification_windows,
+diff --git a/python/sglang/srt/managers/scheduler_runtime_checker_mixin.py b/python/sglang/srt/managers/scheduler_runtime_checker_mixin.py
+index 57a851f..7c0fcb7 100644
+--- a/python/sglang/srt/managers/scheduler_runtime_checker_mixin.py
++++ b/python/sglang/srt/managers/scheduler_runtime_checker_mixin.py
+@@ -1,3 +1,4 @@
++# Modified for infra-42: account for the isolated diagnostic reference cache.
+ from __future__ import annotations
+ 
+ import logging
+@@ -208,6 +209,9 @@ class SchedulerRuntimeCheckerMixin:
+             logger.info(log_msg)
+ 
+         reserved_slots = getattr(self, 'reserved_kv_slots', 0)
++        audit = getattr(self.model_worker, "independent_audit", None)
++        if audit is not None and audit.case is not None:
++            reserved_slots += audit.storage.numel()
+         total_tokens = available_size + evictable_size + protected_size + uncached_size + reserved_slots
+         assert (
+             total_tokens == self.max_total_num_tokens
 diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
-index 4f70e3015f9f84dbd8b25570072dbde84de9db38..be24c29b667c215d1269260266b4b771015ceb2e 100644
+index 4f70e30..be24c29 100644
 --- a/python/sglang/srt/managers/tokenizer_manager.py
 +++ b/python/sglang/srt/managers/tokenizer_manager.py
 @@ -11,6 +11,7 @@
@@ -1608,7 +1955,7 @@ index 4f70e3015f9f84dbd8b25570072dbde84de9db38..be24c29b667c215d1269260266b4b771
              "text": state.text,
              "output_ids": output_ids,
 diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
-index 48c2ca20ab8522cbda194de3fa1546224e1024ab..72f78b772855ebf73b91d3c6353ca177a208bd8a 100644
+index 48c2ca2..09ac012 100644
 --- a/python/sglang/srt/model_executor/forward_batch_info.py
 +++ b/python/sglang/srt/model_executor/forward_batch_info.py
 @@ -11,6 +11,7 @@
@@ -1619,7 +1966,16 @@ index 48c2ca20ab8522cbda194de3fa1546224e1024ab..72f78b772855ebf73b91d3c6353ca177
  """
  Store information about a forward batch.
  
-@@ -513,6 +514,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+@@ -430,6 +431,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+             dimensions=batch.dimensions,
+             return_hidden_states_before_norm=batch.return_hidden_states_before_norm,
+         )
++        if hasattr(batch, "llm42_reference_page_table"):
++            ret.llm42_reference_page_table = batch.llm42_reference_page_table
+         device = model_runner.device
+ 
+         if batch.extend_input_logprob_token_ids is not None:
+@@ -513,6 +516,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
              )
              if ret.positions is None:
                  ret.positions = positions
@@ -1630,7 +1986,7 @@ index 48c2ca20ab8522cbda194de3fa1546224e1024ab..72f78b772855ebf73b91d3c6353ca177
              ret.extend_seq_lens_cpu = batch.extend_seq_lens
              ret.extend_logprob_start_lens_cpu = batch.extend_logprob_start_lens
 diff --git a/python/sglang/srt/server_args.py b/python/sglang/srt/server_args.py
-index a8532b35c12731424b423af5debf8d98c0124a76..5f0def0894bdd4cdc1fa9a17ca5032749371be68 100644
+index a8532b3..8b020de 100644
 --- a/python/sglang/srt/server_args.py
 +++ b/python/sglang/srt/server_args.py
 @@ -11,6 +11,7 @@
@@ -1641,20 +1997,24 @@ index a8532b35c12731424b423af5debf8d98c0124a76..5f0def0894bdd4cdc1fa9a17ca503274
  """The arguments of the server."""
  
  from __future__ import annotations
-@@ -637,6 +638,9 @@ class ServerArgs:
+@@ -637,6 +638,10 @@ class ServerArgs:
      #                  3=batch_invariant+native_rmsnorm+triton_attention (forces triton backend)
      #   enable_llm42: LLM-42 DVR — decode with fast kernels, verify with fixed-shape reductions
      enable_llm42: int = 0
 +    llm42_group_policy: str = "upstream-fill"
 +    llm42_profile_verification: bool = False
 +    llm42_audit_kv_dir: Optional[str] = None
++    llm42_audit_plan: Optional[str] = None
      llm42_window_size: int = 64             # tokens decoded before verification
      llm42_verify_batch_size: int = 8        # requests per verification batch (grouped verification)
      llm42_skip_mismatch: float = 100.0      # 100.0=normal, 0.0=skip all rollbacks, X=inject X% rollback
-@@ -2728,6 +2732,21 @@ class ServerArgs:
+@@ -2728,6 +2733,24 @@ class ServerArgs:
              # TODO remove this environment variable as a whole
              os.environ["SGLANG_ENABLE_DETERMINISTIC_INFERENCE"] = "1"
  
++        if self.llm42_audit_plan and (not self.llm42_audit_kv_dir or not self.enable_llm42 or self.llm42_skip_mismatch != 100):
++            raise ValueError("Independent audit requires DVR, an audit directory and natural verification")
++
 +        if self.enable_llm42:
 +            if self.llm42_window_size < 1 or self.llm42_verify_batch_size < 1:
 +                raise ValueError("DVR requires positive window and group sizes")
@@ -1673,12 +2033,13 @@ index a8532b35c12731424b423af5debf8d98c0124a76..5f0def0894bdd4cdc1fa9a17ca503274
          if self.enable_deterministic_inference and self.enable_llm42:
              raise ValueError(
                  "--enable-deterministic-inference and --enable-llm42 are mutually exclusive. "
-@@ -4799,6 +4818,11 @@ class ServerArgs:
+@@ -4799,6 +4822,12 @@ class ServerArgs:
              "2=batch_invariant+native_rmsnorm, "
              "3=non-batch-invariant (default CUDA in verification).",
          )
 +        parser.add_argument("--llm42-group-policy", choices=("upstream-fill", "ready-only"),
 +                            default=ServerArgs.llm42_group_policy)
++        parser.add_argument("--llm42-audit-plan", help="Bounded isolated diagnostic cases with clean token references.")
 +        parser.add_argument("--llm42-audit-kv-dir", help="New directory for per-rank physical KV probe records.")
 +        parser.add_argument("--llm42-profile-verification", action="store_true",
 +                            help="Synchronize CUDA events to time verification forwards.")

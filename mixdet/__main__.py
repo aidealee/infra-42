@@ -1,4 +1,4 @@
-"""CLI for both CPU acceptance and the four-H100 experiment host."""
+"""CLI for CPU acceptance and the pinned H100 experiment profiles."""
 import argparse
 import json
 import sys
@@ -7,19 +7,21 @@ import time
 from datetime import datetime, timezone
 
 from . import engine
-from .profiles import ROOT, MODELS, MODES, PROFILE
+from .profiles import ROOT, MODELS, MODES, PROFILES
 from .source import prepare
 
 
 def serve(args):
     if args.dry_run:
         spec = engine.launch_spec(args.model, args.mode, args.profile, port=args.port,
-                                  group_size=args.group_size, window_size=args.window_size)
+                                  group_size=args.group_size, window_size=args.window_size,
+                                  admission=args.admission)
         print(json.dumps(spec, indent=2, ensure_ascii=False))
         return
     run = ROOT / "runs/gpu" / ("serve-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))
     with engine.running_server(args.model, args.mode, args.profile, run, port=args.port,
-                               group_size=args.group_size, window_size=args.window_size) as url:
+                               group_size=args.group_size, window_size=args.window_size,
+                               admission=args.admission) as url:
         print(f"{url}/generate  {run}", flush=True)
         try:
             while True:
@@ -44,16 +46,19 @@ def main(argv=None):
     for name in ("serve", "gpu-prepare"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--model", required=True, choices=MODELS)
-        cmd.add_argument("--profile", choices=[PROFILE], default=PROFILE)
+        cmd.add_argument("--profile", choices=PROFILES, help="Default: the selected model's hardware profile")
         if name == "serve":
             cmd.add_argument("--mode", choices=MODES, default="ready-only")
             cmd.add_argument("--port", type=int, default=30000)
-            cmd.add_argument("--window-size", type=int, default=64)
+            cmd.add_argument("--window-size", type=int, help="Default: 32 on TP8, 64 on TP4")
             cmd.add_argument("--group-size", type=int, default=8)
+            cmd.add_argument("--admission", type=int, choices=(8, 16),
+                             help="TP8 real requests admitted concurrently; 16 for the short grouping experiment")
             cmd.add_argument("--dry-run", action="store_true")
             cmd.set_defaults(func=serve)
         else:
-            cmd.set_defaults(func=lambda a: engine.gpu_prepare(a.model, a.profile))
+            cmd.add_argument("--dry-run", action="store_true", help="Show snapshot and runtime build without a GPU")
+            cmd.set_defaults(func=lambda a: engine.gpu_prepare(a.model, a.profile, dry_run=a.dry_run))
     from .experiments import register_experiments
     register_experiments(sub)
     args = p.parse_args(argv)

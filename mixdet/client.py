@@ -64,7 +64,8 @@ class Output:
             "chunks": self.chunks,
             "finish": self.reason,
             "end_s": self.terminal_time,
-            "meta": {k: v for k, v in self.meta.items() if k.startswith("llm42_") or k == "queue_time"},
+            "meta": {k: v for k, v in self.meta.items()
+                     if k.startswith("llm42_") or k in ("queue_time", "total_retractions")},
         }
 
 
@@ -144,6 +145,10 @@ async def replay_async(
                 "sampling_params": {
                     "is_deterministic": spec["det"],
                     "temperature": spec["temperature"],
+                    "top_k": -1,
+                    "top_p": 1.0,
+                    "min_p": 0.0,
+                    "repetition_penalty": 1.0,
                     "max_new_tokens": spec["budget"],
                     "ignore_eos": spec["ignore_eos"],
                 },
@@ -186,7 +191,7 @@ def replay(base, rows, specs, **kwargs):
 def stats(base):
     with urlopen(base + "/llm42_stats", timeout=30) as response:
         result = json.load(response)
-    # TP4/DP1: the endpoint returns one logical scheduler state for the only DP replica.
+    # All profiles use one data-parallel replica, irrespective of TP size.
     if len(result) != 1:
         raise ValueError(f"expected one logical LLM-42 stats mapping, received {list(result)}")
     values = next(iter(result.values()))
