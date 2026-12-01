@@ -1,12 +1,16 @@
 # infra-42
 
-infra-42 在同一台推理服务器上接收普通请求和要求输出可复现的请求。普通请求使用 SGLang 动态组批。确定请求先产生候选，再用同一模型、固定形状的验证前向提交匹配的 token。遇到分歧时，服务回收作废候选的 KV 槽，从纠正后的 token 继续，客户端通过原生 `/generate` 接口读取已提交前缀。
+**English** · [简体中文](README.zh-CN.md)
 
-正式实验使用 **单机 8×NVIDIA H100 80GB（NVLink/NVSwitch）和 Qwen3-235B-A22B-Thinking-2507**。项目锁定微软 LLM-42 的完整提交，以两个独立源码环境运行干净上游和本项目补丁。八卡版本已覆盖无 GPU 的源码、请求状态、配置和实验工具验收。千问实际加载、八卡输出一致性、KV 正确性和性能均待 GPU 实测。[八卡实验手册](reproduce/README.md) · [SOSP 正式版](https://apanwariisc.github.io/publications/sosp-2026-llm42/llm42-sosp26.pdf) · [微软固定源码](https://github.com/microsoft/llm-42/tree/143cb7075d96b756edc3ef44e6f752cb4fcc90e2)
+infra-42 serves ordinary and deterministic requests on the same SGLang server. Ordinary requests use dynamic batching. For a greedy request marked `is_deterministic`, the model drafts a window of tokens, then checks them in a fixed-shape verification pass. At the first mismatch, the server commits the matching prefix and the verifier’s correction, releases the KV cache slots for the discarded suffix, and resumes decoding from the corrected token. The native `/generate` endpoint streams committed tokens.
 
-## 快速开始
+The target is **Qwen3-235B-A22B-Thinking-2507 on one node with 8 × NVIDIA H100 80GB GPUs connected by NVLink/NVSwitch**. The upstream and patched engines run in separate environments built from the same Microsoft LLM-42 commit. The CPU suite passed 44 tests. Model loading, cross-batch output consistency, KV correctness after rollback, and performance on eight GPUs still await measurement. [Eight-GPU reproduction guide (Chinese)](reproduce/README.md) · [SOSP paper](https://apanwariisc.github.io/publications/sosp-2026-llm42/llm42-sosp26.pdf) · [Pinned upstream source](https://github.com/microsoft/llm-42/tree/143cb7075d96b756edc3ef44e6f752cb4fcc90e2)
 
-无卡验收需要 Git、Python 3.11/3.12、Bash、CPU PyTorch 和 NumPy。命令从干净工作目录开始，源码准备阶段需要网络。已有固定提交的本地镜像可传给 `scripts/cpu-check.sh --source /path/to/llm-42`。
+## Quick start
+
+### Check the installation on CPU
+
+From a clean directory, use Bash, Git, and Python 3.11 or 3.12. The commands below install CPU PyTorch and NumPy. Source preparation fetches the pinned upstream commit. To use a local mirror that already contains it, pass `--source /path/to/llm-42` to `scripts/cpu-check.sh`.
 
 ```bash
 git clone https://github.com/aidealee/infra-42.git
@@ -19,35 +23,45 @@ bash scripts/cpu-check.sh
 python -m mixdet serve --model qwen3-235b-thinking-2507 --mode ready-only --dry-run
 ```
 
-无卡检查在 CPU 张量和固定响应上验证提交、回滚、槽地址、流式前缀、轨迹摘要与指标计算。`--dry-run` 打印计划启动的真实 `sglang.launch_server` 命令。取得八卡后按手册准备固定权重与运行环境，再启动服务。[模型与八卡配置](configs/h100-tp8/) · [安装与运行](reproduce/README.md)
+The checks use CPU tensors and test fixtures to exercise commit and rollback, KV slot addressing, streaming prefixes, trace digests, and metric calculations. The dry run prints the `sglang.launch_server` command for the selected mode.
+
+### Serve a request on eight H100s
+
+Follow the reproduction guide to download the pinned weights and tokenizer, prepare both engine environments, and complete the model-load check. Then start the patched server inside the prepared container. [Model and node configuration](configs/h100-tp8/) · [Installation and load check](reproduce/README.md)
 
 ```bash
 python -m mixdet serve --model qwen3-235b-thinking-2507 --profile h100-tp8 --mode ready-only
 ```
 
-在另一终端发一条确定性请求。若使用对话模板，先用固定 tokenizer 的 `apply_chat_template(..., tokenize=True, add_generation_prompt=True)` 生成完整 `input_ids`，保留思考前缀。下面是原生文本接口示例。
+Send a greedy text request from another terminal.
 
 ```bash
 curl -sN http://127.0.0.1:30000/generate -H 'Content-Type: application/json' \
   -d '{"rid":"example-001","text":"What is 7 times 13?","stream":true,"sampling_params":{"temperature":0,"max_new_tokens":96,"is_deterministic":true}}'
 ```
 
-## 服务与实验
+For Qwen chat messages, use the pinned tokenizer’s `apply_chat_template(..., tokenize=True, add_generation_prompt=True)` and pass the resulting `input_ids` to `/generate`. This preserves the model’s thinking prefix.
 
-| 模式 | 引擎与请求行为 |
-|---|---|
-| `fast` | 干净上游，所有请求沿动态推理路径执行。 |
-| `global` | 干净上游，开启全局确定模式 2，实测全部请求的输出一致性。 |
-| `upstream-dvr` | 干净上游，DVR 模式 3，只验证标记请求。 |
-| `upstream-fill` | 项目引擎，验证组优先容纳就绪请求，剩余行可接收部分窗口。 |
-| `ready-only` | 项目引擎，验证满窗或结束的请求，空行用 dummy 补齐。 |
+## Serving modes and experiments
 
-八卡主配置使用 TP8、EP1、DP1、PP1、BF16 权重与 KV、FA3、16K 上下文。服务准入 8 条真实请求，物理池有 24 个请求行。主形状为每请求 32 个验证位置、每组 8 行。64/8 和 32/16 分别改变窗口和组大小。在真实并发 8 时，16 行组最多有 8 行可放真实请求，报告记录实际满组次数、填充量和有效位置率。确定范围以每种形状的独立输出参照为准。
+| Mode | Engine | Request handling |
+|---|---|---|
+| `fast` | Upstream | All requests use standard dynamic batching. |
+| `global` | Upstream | All requests use global deterministic mode (mode 2). The output check measures consistency across batches. |
+| `upstream-dvr` | Upstream | Decode–verify–rollback (mode 3) verifies only marked requests. |
+| `upstream-fill` | Patched | Schedule ready requests first, then fill spare verification rows with partial draft windows. |
+| `ready-only` | Patched | Verify requests with a full window or a finished draft. Pad spare rows with dummy requests. |
 
-实验依次检查权重加载、跨批次输出、回滚后的物理 KV 与下一步 logits，然后比较三种上游模式和两种项目调度策略。完整运行保留输入和配置身份、请求级事件及计数。主表使用自然失配，专用实例承担注入与逐层诊断。[八卡实验命令](reproduce/README.md) · [历史四卡配置与命令](reproduce/four-h100.md)
+The main configuration uses TP8, EP1, DP1, PP1, BF16 weights and KV cache, FlashAttention-3, and a 16K context. The server admits up to eight real requests and allocates 24 physical request rows. Each verification group has eight rows and a 32-token window per row (W32/G8). W64/G8 isolates the window-size change. W32/G16 isolates the group-size change. At concurrency eight, a 16-row group can hold at most eight real requests. The report records full groups, padding, and the fraction of verification positions occupied by real tokens.
 
-## 来源与许可
+1. **Load the model.** Check the Qwen snapshot, eight-rank startup, and serving capacity.
+2. **Check output and rollback.** Compare mixed-batch outputs with a single-request reference for the same mode and shape. After an induced mismatch, compare the physical KV cache and next-step logits with an independent recomputation.
+3. **Measure serving costs.** Replay the same workload across the five modes to compare throughput, latency, and rollback overhead. The main benchmarks count naturally occurring mismatches. Fault injection and per-layer diagnostics use dedicated runs.
 
-Raja Gond、Aditya K Kamath、Ramachandran Ramjee、Ashish Panwar，*LLM-42: Enabling Determinism in LLM Inference with Verified Speculation*，SOSP 2026。确定请求的解码—验证—回滚及分组验证来自 LLM-42。复用本项目实验时请同时注明 infra-42 提交号、模型 revision、服务形状与实测环境。[SOSP 论文](https://doi.org/10.1145/3830418.3843901) · [官方复现包](https://github.com/microsoft/llm-42/tree/143cb7075d96b756edc3ef44e6f752cb4fcc90e2/sosp-artifact)
+Full runs retain the input and configuration identifiers, per-request events, and counters under `runs/gpu`. [Eight-GPU commands and metrics (Chinese)](reproduce/README.md) · [Historical four-GPU setup (Chinese)](reproduce/four-h100.md)
 
-新增代码与文档按 Apache-2.0 发布，上游文件保留原有版权和许可。仓库分发配置、补丁和脚本，模型权重及实验数据从各自来源获取。[LICENSE](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+## Attribution and license
+
+Decode–verify–rollback and grouped verification come from *LLM-42: Enabling Determinism in LLM Inference with Verified Speculation* by Raja Gond, Aditya K Kamath, Ramachandran Ramjee, and Ashish Panwar (SOSP 2026). When reporting infra-42 results, include the repository commit, model revision, verification shape, and measured environment. [Paper](https://doi.org/10.1145/3830418.3843901) · [Official reproduction artifact](https://github.com/microsoft/llm-42/tree/143cb7075d96b756edc3ef44e6f752cb4fcc90e2/sosp-artifact)
+
+New code and documentation use Apache-2.0. Upstream files retain their original copyright notices and licenses. This repository distributes configurations, patches, and scripts. Obtain model weights and experimental data from their respective sources. [License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
